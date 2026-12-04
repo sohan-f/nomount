@@ -7,6 +7,10 @@ if [ -f "$BOOT_SEMAPHORE" ]; then
     klog "boot completed safely."
 fi
 
+if [ ! -f "$NOMOUNT_DATA/disable" ]; then
+    restore_description
+fi
+
 if [ -f "$DUMP_RULES_FLAG" ]; then
     dump_all_rules_logcat "on boot" || true
 fi

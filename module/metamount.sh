@@ -45,7 +45,6 @@ done
 
 if [ "$status" -eq 0 ]; then
     klog "Injection completed"
-    sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
 else
     klogerr "Injection completed with errors."
 fi

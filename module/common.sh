@@ -25,6 +25,12 @@ disable_module() {
     rm -f "$BOOT_SEMAPHORE"
 }
 
+restore_description() {
+    [ -f "$PROP_FILE" ] || return 0
+    grep -qxF "description=$BASE_DESC" "$PROP_FILE" 2>/dev/null && return 0
+    sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
+}
+
 load_ko() {
     local root_cmd=""
     if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then root_cmd="ksud"
