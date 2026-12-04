@@ -864,8 +864,18 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
         payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
         payload->arg1 = payload->data_size = 0;
         rc = nm_walk_partitions(&ctx, targets);
-        if (!rc) rc = nm_flush_rules(payload);
-        if (!rc) rc = ctx.error;
+        if (!rc) {
+            int flush = nm_flush_rules(payload);
+            int queue = ctx.error;
+            int dup = is_load && (flush == -EEXIST || queue == -EEXIST);
+            if (is_load && flush == -EEXIST) flush = 0;
+            if (is_load && queue == -EEXIST) queue = 0;
+            rc = queue ? queue : flush;
+            if (!rc && dup) {
+                static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
+                write_strn(STDERR_FILENO, note, sizeof(note) - 1);
+            }
+        }
     } else if (!rc) rc = -ENOTDIR;
     return rc;
 }
