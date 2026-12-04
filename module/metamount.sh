@@ -40,7 +40,10 @@ for mod_path in "$MODULES_DIR"/*; do
     fi
 
     klog "loading module $mod_name"
-    "$MODDIR/bin/nm" module load "$mod_path" || status=1
+    if ! out=$("$MODDIR/bin/nm" module load "$mod_path" 2>&1); then
+        klogerr "module $mod_name failed: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+        status=1
+    fi
 done
 
 if [ "$status" -eq 0 ]; then
