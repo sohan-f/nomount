@@ -790,6 +790,11 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
         if (!rc) rc = nm_flush_rules(ctx.payload);
         if (!rc) rc = ctx.error;
     } else if (!rc) rc = -ENOTDIR;
+    if (rc == -EEXIST && is_load) {
+        static const char note[] = "nm: module load: duplicate virtual path ignored\n";
+        write_strn(STDERR_FILENO, note, sizeof(note) - 1);
+        rc = 0;
+    }
     if (rc) nm_error(is_load ? "module load" : "module unload", rc);
     const char *status = is_load ? "nm_load_status=" : "nm_unload_status=";
     write_strn(STDERR_FILENO, status, strlen(status));
