@@ -13,6 +13,7 @@ int main(int argc, char **argv) {
 
     int exit_code = 1;
     struct nm_workspace workspace;
+    workspace.no_sibling_cmd = 0;
     struct nm_payload *payload = &workspace.payload;
     struct nm_args args;
     parse_arguments(argc, argv, &args);

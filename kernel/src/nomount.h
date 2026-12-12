@@ -279,6 +279,7 @@ enum {
     NM_CMD_BLOCK_ISOLATED_UIDS,
     NM_CMD_GET_ISOLATED_STATE,
     NM_CMD_ADD_SIBLINGS,
+    NM_CMD_DEL_SIBLINGS,
 };
 
 struct nm_payload {
