@@ -1672,7 +1672,8 @@ static struct nm_node *nm_alloc_node(const char *path, u16 len, u32 hash)
 }
 
 /** Child array operations **/
-static void nm_rebuild_children(struct nm_child_array *array, struct nm_child_array *old, struct nm_child extra, int skip)
+static void nm_rebuild_children(struct nm_child_array *array, struct nm_child_array *old,
+                                const struct nm_child *extra, int extra_count, int skip)
 {
     int count = old ? old->count : 0;
     struct nm_child *entries = nm_entries(array);
@@ -1682,14 +1683,15 @@ static void nm_rebuild_children(struct nm_child_array *array, struct nm_child_ar
         int at = 0;
         for (int i = 0; i < count; i++)
             if (i != skip) entries[at++] = nm_entries(old)[i];
-        if (extra.node) entries[at] = extra;
+        for (int i = 0; i < extra_count; i++) entries[at++] = extra[i];
         return;
     }
 
     memset(array->starts, 0, array->bucket_slots * sizeof(u32));
     for (int i = 0; i < count; i++)
         if (i != skip) array->starts[nm_child_bucket(array, nm_entries(old)[i].hash)]++;
-    if (extra.node) array->starts[nm_child_bucket(array, extra.hash)]++;
+    for (int i = 0; i < extra_count; i++)
+        array->starts[nm_child_bucket(array, extra[i].hash)]++;
 
     for (b = 1; b < array->bucket_slots; b++)
         array->starts[b] += array->starts[b - 1];
@@ -1699,8 +1701,8 @@ static void nm_rebuild_children(struct nm_child_array *array, struct nm_child_ar
         struct nm_child *child = &nm_entries(old)[i];
         entries[--array->starts[nm_child_bucket(array, child->hash)]] = *child;
     }
-    if (extra.node)
-        entries[--array->starts[nm_child_bucket(array, extra.hash)]] = extra;
+    for (int i = extra_count - 1; i >= 0; i--)
+        entries[--array->starts[nm_child_bucket(array, extra[i].hash)]] = extra[i];
 }
 
 static bool nm_rules_need_readdir(struct nm_node *node, struct nm_rule_array *rules)
@@ -1766,7 +1768,7 @@ static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_
         memcpy(nm_entries(array), nm_entries(old), pos * sizeof(struct nm_child));
         nm_entries(array)[pos] = child;
         memcpy(nm_entries(array) + pos + 1, nm_entries(old) + pos, (count - pos) * sizeof(struct nm_child));
-    } else nm_rebuild_children(array, old, child, -1);
+    } else nm_rebuild_children(array, old, &child, 1, -1);
 
     WRITE_ONCE(child_node->parent, parent);
     atomic_inc(&parent->refs);
@@ -1775,6 +1777,36 @@ static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_
     if (nm_node_needs_proxy(child_node, rcu_dereference_protected(child_node->rules, lockdep_is_held(&nm_mutex))))
         WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count + 1);
     nm_publish_child_view_locked(parent, array);
+    return 0;
+}
+
+struct nm_sibling_batch {
+    struct nm_node *parent;
+    struct nm_child_array *array;
+    struct nm_child *extra;
+    int count;
+    int capacity;
+    bool disabled;
+};
+
+static int nm_batch_inject_child_locked(struct nm_sibling_batch *batch, struct nm_node *parent,
+                                        struct nm_node *child, const char *name, size_t name_len)
+{
+    u32 hash;
+    int i;
+
+    if (!batch || batch->parent != parent || !batch->array)
+        return nm_inject_child_locked(parent, child, name, name_len);
+    if (unlikely(!name_len || name_len > NAME_MAX)) return -EINVAL;
+    if (nm_find_child(parent, name, name_len)) return -EEXIST;
+    for (i = 0; i < batch->count; i++)
+        if (nm_child_matches(batch->extra[i].node, name, name_len)) return -EEXIST;
+    if (batch->count == batch->capacity) return -E2BIG;
+
+    hash = nm_name_hash(name, name_len);
+    child->name_len = name_len;
+    child->name_hash = (u16)hash;
+    batch->extra[batch->count++] = (struct nm_child){ .node = child, .hash = hash };
     return 0;
 }
 
@@ -1804,7 +1836,7 @@ static struct nm_node *nm_delete_child_locked(struct nm_node *node, bool clear)
                 for (; i < array->bucket_slots; i++) array->starts[i] = old->starts[i] - 1;
                 memcpy(nm_entries(array), nm_entries(old), pos * sizeof(struct nm_child));
                 memcpy(nm_entries(array) + pos, nm_entries(old) + pos + 1, (new_count - pos) * sizeof(struct nm_child));
-            } else nm_rebuild_children(array, old, (struct nm_child){0}, pos);
+            } else nm_rebuild_children(array, old, NULL, 0, pos);
         }
     }
     nm_publish_child_view_locked(parent, array);
@@ -2085,7 +2117,8 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
 }
 
 /** Virtual topology generation **/
-static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid)
+static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid,
+                                        struct nm_sibling_batch *batch)
 {
     struct nm_node *child = target, *parent;
     struct hlist_node *h_tmp;
@@ -2106,7 +2139,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
                 nm_prepare_native_file(child, parent, &parent->pinned_path, name);
                 if (!(err = nm_hijack_dir_ops(parent, d_backing_inode(parent->pinned_path.dentry))) &&
-                    !(err = nm_inject_child_locked(parent, child, name, name_len)))
+                    !(err = nm_batch_inject_child_locked(batch, parent, child, name, name_len)))
                     nm_drop_child_dentry(parent->pinned_path.dentry, name, name_len);
                 break;
             }
@@ -2125,7 +2158,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 break;
             }
 
-            if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor)
+            if (!(err = nm_batch_inject_child_locked(batch, parent, child, name, name_len)) && have_anchor)
                 nm_drop_child_dentry(anchor.dentry, name, name_len);
             if (have_anchor) path_put(&anchor);
             break;
@@ -2187,7 +2220,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         RCU_INIT_POINTER(parent->rules, &nm_virtual_parent_rules);
 
         hlist_add_head(&parent->ht_node, &pending);
-        err = nm_inject_child_locked(parent, child, name, name_len);
+        err = nm_batch_inject_child_locked(batch, parent, child, name, name_len);
         if (err) break;
         child = parent;
         len = parent_len;
@@ -2229,8 +2262,66 @@ static void nm_invalidate_cached_child(const char *path, u16 len)
     path_put(&parent);
 }
 
+static void nm_batch_observe_child_locked(struct nm_sibling_batch *batch, struct nm_node *node)
+{
+    struct nm_child_array *old;
+    struct nm_node *parent;
+    u16 parent_len;
+    int count;
+
+    if (!batch || batch->parent || batch->disabled || !(parent = node->parent)) return;
+    parent_len = node->path_len - node->name_len;
+    parent_len = parent_len > 1 ? parent_len - 1 : 1;
+    if (parent->path_len != parent_len || memcmp(parent->path, node->path, parent_len)) return;
+
+    old = rcu_dereference_protected(parent->children, lockdep_is_held(&nm_mutex));
+    count = old ? old->count : 0;
+    batch->array = nm_alloc_child_array(count + batch->capacity);
+    if (!batch->array) {
+        batch->disabled = true;
+        return;
+    }
+    batch->parent = parent;
+}
+
+static void nm_batch_flush_locked(struct nm_sibling_batch *batch)
+{
+    struct nm_child_array *old;
+    struct nm_node *parent = batch->parent;
+    int count;
+
+    if (parent && batch->array && batch->count) {
+        old = rcu_dereference_protected(parent->children, lockdep_is_held(&nm_mutex));
+        count = old ? old->count : 0;
+        batch->array->count = count + batch->count;
+        nm_rebuild_children(batch->array, old, batch->extra, batch->count, -1);
+
+        for (int i = 0; i < batch->count; i++) {
+            struct nm_node *child = batch->extra[i].node;
+            struct nm_rule_array *rules = rcu_dereference_protected(child->rules, lockdep_is_held(&nm_mutex));
+
+            WRITE_ONCE(child->parent, parent);
+            atomic_inc(&parent->refs);
+            if (nm_rules_need_readdir(child, rules))
+                WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
+            if (nm_node_needs_proxy(child, rules))
+                WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count + 1);
+        }
+        nm_publish_child_view_locked(parent, batch->array);
+        batch->array = NULL;
+
+        for (int i = 0; i < batch->count; i++)
+            nm_invalidate_cached_child(batch->extra[i].node->path, batch->extra[i].node->path_len);
+    }
+    kfree(batch->array);
+    batch->array = NULL;
+    batch->parent = NULL;
+    batch->count = 0;
+}
+
 static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len, u16 r_len, u32 flags,
-                              unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
+                              unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end,
+                              struct nm_sibling_batch *batch)
 {
     struct nm_rule new_rule;
     struct nm_node *node;
@@ -2308,7 +2399,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (attach_parent) {
         rcu_assign_pointer(node->rules, array);
-        if ((err = nm_generate_virtual_topology(node, uid))) {
+        if ((err = nm_generate_virtual_topology(node, uid, batch))) {
             if (fresh) {
                 nm_delete_child_locked(node, false);
                 nm_retire_node_locked(node);
@@ -2323,6 +2414,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         nm_publish_rules_locked(node, array, old);
     }
 
+    nm_batch_observe_child_locked(batch, node);
     nm_invalidate_cached_child(node->path, node->path_len);
     return 0;
 
@@ -2527,6 +2619,32 @@ static __always_inline int nm_uid_del(uid_t target)
 
 /*** Payload Communication API ***/
 
+static int nm_validate_sibling_payload(const char *buf, const char *end)
+{
+    const char *parent = NULL;
+    u16 parent_len = 0;
+
+    while (buf < end) {
+        struct nm_rule_hdr h;
+        const char *path;
+        u16 len = 1;
+
+        if ((size_t)(end - buf) < sizeof(h)) return -EINVAL;
+        h = *(const struct nm_rule_hdr *)buf;
+        if (!h.v_len || h.v_len >= PATH_MAX || !h.r_len || h.r_len >= PATH_MAX ||
+            h.flags || h.v_len + h.r_len > (size_t)(end - buf) - sizeof(h))
+            return -EINVAL;
+        path = buf + sizeof(h);
+        for (u16 i = 1; i < h.v_len; i++)
+            if (path[i] == '/') len = i;
+        if (parent && (len != parent_len || memcmp(path, parent, len))) return -EINVAL;
+        parent = path;
+        parent_len = len;
+        buf += sizeof(h) + h.v_len + h.r_len;
+    }
+    return 0;
+}
+
 static int nm_process_payload(unsigned long user_addr)
 {
     struct nm_payload *payload;
@@ -2550,11 +2668,22 @@ static int nm_process_payload(unsigned long user_addr)
             memcpy(payload->buffer, NOMOUNT_VERSION, (payload->data_size = strlen(NOMOUNT_VERSION)));
             break;
 
-        case NM_CMD_ADD_RULE: {
+        case NM_CMD_ADD_RULE:
+        case NM_CMD_ADD_SIBLINGS: {
             unsigned int data_size = payload->data_size, offset = payload->arg1;
+            struct nm_sibling_batch batch = {0};
+            bool siblings = payload->cmd == NM_CMD_ADD_SIBLINGS;
+
             if (data_size > sizeof(payload->buffer) || offset > data_size) { payload->status = -EINVAL; break; }
             buf_ptr = payload->buffer + offset;
             buf_end = payload->buffer + data_size;
+            if (siblings) {
+                int err = nm_validate_sibling_payload(buf_ptr, buf_end);
+                if (err) { payload->status = err; break; }
+                batch.capacity = (buf_end - buf_ptr) / (sizeof(struct nm_rule_hdr) + 2);
+                batch.extra = kmalloc_array(batch.capacity, sizeof(*batch.extra), GFP_KERNEL);
+                if (!batch.extra) batch.disabled = true;
+            }
             mutex_lock(&nm_mutex);
             while (buf_ptr < buf_end) {
                 struct nm_rule_hdr h;
@@ -2570,11 +2699,15 @@ static int nm_process_payload(unsigned long user_addr)
                     break;
                 }
                 buf_ptr += sizeof(h);
-                err = nm_add_rule_locked(buf_ptr, buf_ptr + h.v_len, h.v_len, h.r_len, h.flags, h.uid, h.uid_end, h.deny_start, h.deny_end);
+                err = nm_add_rule_locked(buf_ptr, buf_ptr + h.v_len, h.v_len, h.r_len, h.flags,
+                                         h.uid, h.uid_end, h.deny_start, h.deny_end,
+                                         siblings ? &batch : NULL);
                 if (!payload->status) payload->status = err;
                 buf_ptr += (size_t)(h.v_len + h.r_len);
             }
+            if (siblings) nm_batch_flush_locked(&batch);
             mutex_unlock(&nm_mutex);
+            kfree(batch.extra);
             payload->arg1 = buf_ptr - payload->buffer;
             break;
         }

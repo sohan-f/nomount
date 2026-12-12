@@ -35,6 +35,7 @@ enum {
     NM_CMD_GET_UIDS,
     NM_CMD_BLOCK_ISOLATED_UIDS,
     NM_CMD_GET_ISOLATED_STATE,
+    NM_CMD_ADD_SIBLINGS,
 };
 
 enum nm_cli_action {
@@ -68,6 +69,7 @@ struct nm_payload {
 
 struct nm_workspace {
     struct nm_payload payload;
+    int no_sibling_cmd;
     char cwd[PATH_MAX];
 } __attribute__((aligned(4096)));
 
@@ -502,9 +504,75 @@ static noinline void nm_warn_loop(const char *path) {
     write_strn(STDERR_FILENO, "\n", 1);
 }
 
+static int nm_cmd_is_add(unsigned cmd) {
+    return cmd == NM_CMD_ADD_RULE || cmd == NM_CMD_ADD_SIBLINGS;
+}
+
+static int nm_send_rule_range(struct nm_payload *p, unsigned cmd, unsigned start, unsigned end) {
+    p->cmd = cmd;
+    p->arg1 = start;
+    p->data_size = end;
+    return nm_send_payload(p);
+}
+
+static unsigned nm_sibling_parent_len(const char *path, unsigned len) {
+    unsigned parent = 1;
+    for (unsigned i = 1; i < len; i++)
+        if (path[i] == '/') parent = i;
+    return parent;
+}
+
+static int nm_flush_siblings(struct nm_payload *p) {
+    unsigned total = p->data_size, pos = 0, plain = 0;
+    int error = 0;
+
+    while (pos < total && p->cmd == NM_CMD_ADD_SIBLINGS) {
+        struct nm_rule_hdr *h = (void *)(p->buffer + pos);
+        unsigned next = pos + sizeof(*h) + h->v_len + h->r_len;
+        unsigned start, parent_len;
+        const char *parent;
+        int count = 0, rc;
+
+        if (h->flags || !h->r_len) { pos = next; continue; }
+        start = pos;
+        parent = p->buffer + pos + sizeof(*h);
+        parent_len = nm_sibling_parent_len(parent, h->v_len);
+        do {
+            h = (void *)(p->buffer + pos);
+            pos = next;
+            count++;
+            if (pos == total) break;
+            h = (void *)(p->buffer + pos);
+            next = pos + sizeof(*h) + h->v_len + h->r_len;
+        } while (!h->flags && h->r_len &&
+                 nm_sibling_parent_len(p->buffer + pos + sizeof(*h), h->v_len) == parent_len &&
+                 !memcmp(p->buffer + pos + sizeof(*h), parent, parent_len));
+        if (count < 2) continue;
+
+        if (plain < start) {
+            rc = nm_send_rule_range(p, NM_CMD_ADD_RULE, plain, start);
+            if (rc && !error) error = rc;
+        }
+        rc = nm_send_rule_range(p, NM_CMD_ADD_SIBLINGS, start, pos);
+        if (!rc && p->arg1 == start) {
+            ((struct nm_workspace *)p)->no_sibling_cmd = 1;
+            rc = nm_send_rule_range(p, NM_CMD_ADD_RULE, start, pos);
+        }
+        if (rc && !error) error = rc;
+        plain = pos;
+    }
+    if (plain < total) {
+        int rc = nm_send_rule_range(p, NM_CMD_ADD_RULE, plain, total);
+        if (rc && !error) error = rc;
+    }
+    p->cmd = ((struct nm_workspace *)p)->no_sibling_cmd ? NM_CMD_ADD_RULE : NM_CMD_ADD_SIBLINGS;
+    p->arg1 = p->data_size = 0;
+    return error;
+}
+
 static int nm_flush_rules(struct nm_payload *p) {
     if (!p->data_size) return 0;
-    int error = nm_send_payload(p);
+    int error = p->cmd == NM_CMD_ADD_SIBLINGS ? nm_flush_siblings(p) : nm_send_payload(p);
     p->arg1 = p->data_size = 0;
     return error;
 }
@@ -512,7 +580,7 @@ static int nm_flush_rules(struct nm_payload *p) {
 static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsigned flags,
                          const char *cwd, const char *vpath, const char *rpath) {
     int error = 0;
-    unsigned header = p->cmd == NM_CMD_ADD_RULE ? sizeof(struct nm_rule_hdr) : sizeof(struct nm_del_hdr);
+    unsigned header = nm_cmd_is_add(p->cmd) ? sizeof(struct nm_rule_hdr) : sizeof(struct nm_del_hdr);
     for (;;) {
         char *start = p->buffer + p->data_size, *end = p->buffer + sizeof(p->buffer);
         if (end - start < header) goto full;
@@ -524,7 +592,7 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
             if (rlen < 0) return nm_invalid_path(rpath, rlen);
             goto full;
         }
-        if (p->cmd == NM_CMD_ADD_RULE) {
+        if (nm_cmd_is_add(p->cmd)) {
             struct nm_rule_hdr *h = (void *)start;
             h->flags = flags;
             h->uid = args->target_uid; h->uid_end = args->target_uid_end;
@@ -560,7 +628,7 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         if (!(flags & NM_FLAG_WHITEOUT)) return;
         rc = nm_collect_mapping(ctx, flags);
     } else {
-        const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
+        const char *real = nm_cmd_is_add(ctx->payload->cmd) && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
     }
     if (rc && !ctx->error) ctx->error = rc;
@@ -784,7 +852,7 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
     else if (!realpath(args->mod_path, ctx.path)) rc = -errno;
     else if ((rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
-        ctx.payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
+        ctx.payload->cmd = is_load ? (ws->no_sibling_cmd ? NM_CMD_ADD_RULE : NM_CMD_ADD_SIBLINGS) : NM_CMD_DEL_RULE;
         ctx.payload->arg1 = ctx.payload->data_size = 0;
         rc = nm_walk_partitions(&ctx, args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS);
         if (!rc) rc = nm_flush_rules(ctx.payload);
