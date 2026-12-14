@@ -2431,6 +2431,7 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avai
             for (int i = 0; i < rules->count; i++, bkt_idx++) {
                 struct nm_rule *r = &rules->rules[i];
                 char *p = NULL;
+                const char *q;
                 int r_len_str = 0;
                 size_t head_len;
 
@@ -2445,7 +2446,9 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avai
                         status = PTR_ERR(p);
                         goto list_done;
                     }
-                    r_len_str = strnlen(p, buf_end - p);
+                    q = p;
+                    while (q < buf_end && *q) q++;
+                    r_len_str = q - p;
                 }
                 if (head_len + r_len_str > (size_t)(buf_end - buf_ptr)) goto list_full;
                 if (p && p != buf_ptr + head_len) memmove(buf_ptr + head_len, p, r_len_str);
