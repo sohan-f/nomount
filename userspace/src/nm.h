@@ -153,13 +153,21 @@ struct nm_catalog {
     int nmaps, maps_cap;
 };
 
+struct nm_symlink_retry {
+    struct nm_symlink_retry *next;
+    char path[];
+};
+
 struct nm_walk {
     struct nm_payload *payload;
     struct nm_catalog *catalog;
+    struct nm_symlink_retry *deferred;
+    struct nm_symlink_retry *pending;
     int module_index;
     size_t root_len;
     int has_injectable;
     int retry;
+    int progress;
     int error;
     const char *targets;
     char path[PATH_MAX];
@@ -843,6 +851,33 @@ static int nm_dir_flags(int fd, int has_remove, int has_replace, int has_content
     return has_content ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
 
+static void nm_symlink_retries_free(struct nm_symlink_retry *retry) {
+    while (retry) {
+        struct nm_symlink_retry *next = retry->next;
+        free(retry);
+        retry = next;
+    }
+}
+
+static int nm_defer_symlink(struct nm_walk *ctx) {
+    size_t len = strlen(ctx->path) + 1;
+    struct nm_symlink_retry *retry = malloc(sizeof(*retry) + len);
+    if (!retry) return -ENOMEM;
+    retry->next = ctx->pending;
+    memcpy(retry->path, ctx->path, len);
+    ctx->pending = retry;
+    return 0;
+}
+
+static void nm_note_symlink_resolved(struct nm_walk *ctx) {
+    for (struct nm_symlink_retry *retry = ctx->deferred; retry; retry = retry->next) {
+        if (!strcmp(retry->path, ctx->path)) {
+            ctx->progress = 1;
+            return;
+        }
+    }
+}
+
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
                            unsigned char type, const struct nm_ancestor *parent) {
     struct nm_scan scan = { 0 };
@@ -857,8 +892,10 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             if (errno != ENOENT && errno != ENOTDIR) return -errno;
             /* The target may be a rule still queued in this batch. */
             ctx->retry = 1;
-            return 0;
+            if (!ctx->payload || ctx->payload->cmd != NM_CMD_ADD_RULE) return 0;
+            return nm_defer_symlink(ctx);
         }
+        nm_note_symlink_resolved(ctx);
         type = st.st_mode >> 12;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
@@ -959,7 +996,7 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
         for (int pass = 0; ; pass++) {
             int flush, queue, dup;
             payload->arg1 = payload->data_size = 0;
-            ctx.retry = 0;
+            ctx.retry = ctx.progress = 0;
             ctx.error = 0;
             rc = nm_walk_partitions(&ctx, targets);
             if (rc) break;
@@ -970,9 +1007,14 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             if (is_load && queue == -EEXIST) queue = 0;
             rc = queue ? queue : flush;
             if (!rc && dup && !pass) write_strn(STDERR_FILENO, note, sizeof(note) - 1);
-            if (rc || !is_load || !ctx.retry || pass) break;
+            if (rc || !is_load || !ctx.retry || (pass && !ctx.progress)) break;
+            nm_symlink_retries_free(ctx.deferred);
+            ctx.deferred = ctx.pending;
+            ctx.pending = NULL;
         }
     } else if (!rc) rc = -ENOTDIR;
+    nm_symlink_retries_free(ctx.deferred);
+    nm_symlink_retries_free(ctx.pending);
     return rc;
 }
 
