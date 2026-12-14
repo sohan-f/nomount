@@ -2562,10 +2562,7 @@ static int nm_process_payload(unsigned long user_addr, u32 size)
     size_t avail;
     int pinned, ret = -EFAULT;
 
-    if (!size) {
-        if (pg_off) return -EINVAL;
-        size = sizeof(*payload);
-    }
+    if (!size) size = sizeof(*payload);
     if (size < sizeof(*payload) || size > NM_MAX_PAYLOAD || pg_off + sizeof(*payload) > PAGE_SIZE)
         return -EINVAL;
 
