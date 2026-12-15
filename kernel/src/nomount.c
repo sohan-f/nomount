@@ -389,8 +389,29 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if ((whiteout && !inode) || match_rule) return 1;
     if (inode && nm_inode_is_virtual(inode)) {
-        if (!has_rule && bound && bound->backing_child)
+        if (!has_rule && bound && bound->backing_child) {
+            struct nm_inode_info *pinfo = READ_ONCE(parent_inode->i_private);
+            struct inode *b_dir = pinfo ? pinfo->r_inode : NULL;
+            struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
+            struct dentry *pinned = READ_ONCE(bound->r_path.dentry);
+            struct inode *ri;
+            unsigned int hash;
+
+            if (likely(b_dir && backing_parent && pinned && !d_unlinked(pinned) &&
+                       !(READ_ONCE(pinned->d_flags) & DCACHE_OP_REVALIDATE) &&
+                       nm_backing_name_matches(pinned, backing_parent, name, &hash) &&
+                       (ri = d_backing_inode(pinned)) && ri == READ_ONCE(bound->r_inode) &&
+                       nm_inode_matches_attrs(inode, ri))) {
+                int mask = MAY_EXEC;
+                int ret;
+
+                if (flags & LOOKUP_RCU) mask |= MAY_NOT_BLOCK;
+                ret = nm_inode_permission(b_dir, mask);
+                if (unlikely(ret)) return (flags & LOOKUP_RCU) ? -ECHILD : ret;
+                return 1;
+            }
             return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
+        }
         return nm_drop_dentry(dentry, flags);
     }
 
