@@ -60,6 +60,7 @@ static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
+static u32 nm_rule_gen = 1;
 
 static void nm_reclaim(struct work_struct *work);
 static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
@@ -96,6 +97,8 @@ struct nm_inode_info {
     struct path r_path;
     struct inode *r_inode;
     struct nm_node *node;
+    u32 bound_gen;
+    u32 bound_uid;
     bool opaque;
     bool backing_child;
     bool direct_ok;

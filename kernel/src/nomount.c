@@ -354,7 +354,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
-    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
+    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false, fast_hit = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -374,15 +374,31 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
         node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_find_child(parent_node, name->name, name->len) : NULL;
-    if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
-        has_rule = true;
-        if (rule->flags & NM_FLAG_WHITEOUT)
-            whiteout = true;
-        else if (inode && nm_inode_is_virtual(inode)) {
-            if (rule->flags & NM_FLAG_IS_DIR)
-                match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
-            else
-                match_rule = nm_binding_matches_rule(inode, rule);
+    if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val)))) {
+        u32 gen = smp_load_acquire(&nm_rule_gen);
+
+        if (bound && bound->node == node &&
+            smp_load_acquire(&bound->bound_gen) == gen && READ_ONCE(bound->bound_uid) == fsuid) {
+            struct dentry *pinned = READ_ONCE(bound->r_path.dentry);
+            struct inode *ri = pinned ? d_backing_inode(pinned) : NULL;
+            match_rule = likely(ri && ri == READ_ONCE(bound->r_inode) && ri->i_nlink &&
+                                nm_inode_matches_attrs(inode, ri));
+            fast_hit = match_rule;
+        }
+        if (!match_rule && (rule = nm_select_rule(node, fsuid))) {
+            has_rule = true;
+            if (rule->flags & NM_FLAG_WHITEOUT)
+                whiteout = true;
+            else if (inode && nm_inode_is_virtual(inode)) {
+                if (rule->flags & NM_FLAG_IS_DIR)
+                    match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
+                else
+                    match_rule = nm_binding_matches_rule(inode, rule);
+            }
+        }
+        if (match_rule && bound && !fast_hit) {
+            WRITE_ONCE(bound->bound_uid, fsuid);
+            smp_store_release(&bound->bound_gen, gen);
         }
     }
     rcu_read_unlock();
@@ -1877,6 +1893,13 @@ static struct nm_rule_array nm_virtual_parent_rules = {
     .rules = { { .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR } },
 };
 
+static __always_inline void nm_rule_gen_bump(void)
+{
+    u32 gen = READ_ONCE(nm_rule_gen) + 1;
+    if (unlikely(!gen)) gen = 1;
+    smp_store_release(&nm_rule_gen, gen);
+}
+
 static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *array, struct nm_rule_array *old)
 {
     struct nm_node *parent = node->parent;
@@ -1888,6 +1911,7 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     if (parent && !before && after) WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
     if (parent && !proxy_before && proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count + 1);
     rcu_assign_pointer(node->rules, array);
+    nm_rule_gen_bump();
     if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (parent && proxy_before && !proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count - 1);
     if (old && old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
@@ -1905,6 +1929,7 @@ static void nm_retire_node_locked(struct nm_node *node)
     struct nm_rule_array *array = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     nm_put_pinned_path_locked(node);
     RCU_INIT_POINTER(node->rules, NULL);
+    nm_rule_gen_bump();
     node->next = nm_retired_nodes;
     nm_retired_nodes = node;
     if (array && array != &nm_virtual_parent_rules) nm_retire_array_locked(array);
@@ -1969,6 +1994,7 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
     int err;
 
     RCU_INIT_POINTER(node->rules, NULL);
+    nm_rule_gen_bump();
     err = nm_open_native_dir(node->path, &anchor);
     rcu_assign_pointer(node->rules, old);
     if (err) return err;
@@ -2352,12 +2378,14 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (attach_parent) {
         rcu_assign_pointer(node->rules, array);
+        nm_rule_gen_bump();
         if ((err = nm_generate_virtual_topology(node, uid))) {
             if (fresh) {
                 nm_delete_child_locked(node, false);
                 nm_retire_node_locked(node);
             } else {
                 RCU_INIT_POINTER(node->rules, NULL);
+                nm_rule_gen_bump();
                 nm_retire_array_locked(array);
             }
             return err;
