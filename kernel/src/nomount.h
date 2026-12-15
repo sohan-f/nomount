@@ -18,6 +18,8 @@
 #include <linux/random.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#include <linux/stat.h>
+#include <linux/seqlock.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 #include <linux/fscrypt.h>
 #endif
@@ -99,9 +101,14 @@ struct nm_inode_info {
     struct nm_node *node;
     u32 bound_gen;
     u32 bound_uid;
+    u32 stat_mask;
     bool opaque;
     bool backing_child;
     bool direct_ok;
+    bool stat_valid;
+    seqcount_t stat_seq;
+    spinlock_t stat_lock;
+    struct kstat stat;
     struct rcu_head rcu;
 };
 
@@ -418,6 +425,33 @@ static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_in
     v_inode->i_atime = r_inode->i_atime;
     v_inode->i_mtime = r_inode->i_mtime;
     v_inode->i_ctime = r_inode->i_ctime;
+#endif
+}
+
+static inline struct timespec64 nm_inode_atime(const struct inode *inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+    return inode_get_atime(inode);
+#else
+    return inode->i_atime;
+#endif
+}
+
+static inline struct timespec64 nm_inode_mtime(const struct inode *inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+    return inode_get_mtime(inode);
+#else
+    return inode->i_mtime;
+#endif
+}
+
+static inline struct timespec64 nm_inode_ctime(const struct inode *inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+    return inode_get_ctime(inode);
+#else
+    return inode->i_ctime;
 #endif
 }
 

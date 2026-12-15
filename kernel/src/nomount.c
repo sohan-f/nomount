@@ -508,6 +508,8 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
             .backing_child = rule_info->backing_child,
         };
+        seqcount_init(&info->stat_seq);
+        spin_lock_init(&info->stat_lock);
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
         unlock_new_inode(inode);
     }
@@ -1193,6 +1195,64 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
+static bool nm_stat_cache_valid(struct nm_inode_info *info, struct inode *r_inode)
+{
+    struct kstat *s = &info->stat;
+    struct timespec64 atime, mtime, ctime;
+
+    if (!info->stat_valid || info->r_inode != r_inode)
+        return false;
+    if (s->size != i_size_read(r_inode) || s->mode != r_inode->i_mode || s->nlink != r_inode->i_nlink ||
+        !uid_eq(s->uid, r_inode->i_uid) || !gid_eq(s->gid, r_inode->i_gid) ||
+        s->blocks != r_inode->i_blocks)
+        return false;
+    atime = nm_inode_atime(r_inode);
+    mtime = nm_inode_mtime(r_inode);
+    ctime = nm_inode_ctime(r_inode);
+    return timespec64_equal(&s->atime, &atime) &&
+           timespec64_equal(&s->mtime, &mtime) &&
+           timespec64_equal(&s->ctime, &ctime);
+}
+
+static bool nm_stat_cache_get(struct nm_inode_info *info, struct inode *r_inode,
+                              struct kstat *out, u32 request_mask)
+{
+    unsigned int seq;
+    bool hit;
+
+    do {
+        hit = false;
+        seq = read_seqcount_begin(&info->stat_seq);
+        if (!info->stat_valid || info->r_inode != r_inode ||
+            (request_mask & ~info->stat_mask) != 0 ||
+            !nm_stat_cache_valid(info, r_inode))
+            break;
+        *out = info->stat;
+        hit = true;
+    } while (read_seqcount_retry(&info->stat_seq, seq));
+    return hit;
+}
+
+static void nm_stat_cache_set(struct nm_inode_info *info, const struct kstat *stat, u32 request_mask)
+{
+    spin_lock(&info->stat_lock);
+    write_seqcount_begin(&info->stat_seq);
+    info->stat = *stat;
+    info->stat_mask = request_mask;
+    info->stat_valid = true;
+    write_seqcount_end(&info->stat_seq);
+    spin_unlock(&info->stat_lock);
+}
+
+static void nm_stat_cache_invalidate(struct nm_inode_info *info)
+{
+    spin_lock(&info->stat_lock);
+    write_seqcount_begin(&info->stat_seq);
+    info->stat_valid = false;
+    write_seqcount_end(&info->stat_seq);
+    spin_unlock(&info->stat_lock);
+}
+
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1201,6 +1261,9 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 {
 #ifdef NM_HAS_GETATTR_REQUEST_MASK
     struct dentry *dentry = path->dentry;
+#else
+    u32 request_mask = STATX_BASIC_STATS;
+    unsigned int query_flags = 0;
 #endif
     struct inode *r_inode, *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
@@ -1214,12 +1277,26 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
     } else {
+#ifdef AT_STATX_FORCE_SYNC
+        bool force_sync = query_flags & AT_STATX_FORCE_SYNC;
+#else
+        bool force_sync = false;
+#endif
+        if (info->direct_ok && !force_sync &&
+            nm_stat_cache_get(info, r_inode, stat, request_mask)) {
+            stat->ino = v_inode->i_ino;
+            stat->dev = v_inode->i_sb->s_dev;
+            stat->mode = nm_visible_mode(stat->mode);
+            return 0;
+        }
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
         res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
 #else
         res = r_inode->i_op->getattr(IDMAP_PATH(info->r_path) &info->r_path, stat, request_mask, query_flags);
 #endif
         if (likely(res == 0)) {
+            if (info->direct_ok)
+                nm_stat_cache_set(info, stat, request_mask);
             stat->ino = v_inode->i_ino;
             stat->dev = v_inode->i_sb->s_dev;
             stat->mode = nm_visible_mode(stat->mode);
@@ -1243,6 +1320,7 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     inode_lock(r_inode);
     err = notify_change(IDMAP_CALL info->r_path.dentry, attr, NULL);
     inode_unlock(r_inode);
+    nm_stat_cache_invalidate(info);
 
     if (likely(!err)) {
         if (attr->ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
