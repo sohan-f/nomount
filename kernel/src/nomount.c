@@ -10,6 +10,19 @@
 #include <asm/ioctls.h>
 #include "nomount.h"
 
+#define NM_PENDING_BUCKETS 64
+
+struct nm_pending {
+    struct nm_node *node;
+    struct nm_child_array *array;
+    s32 *next;
+    s32 *buckets;
+    int capacity;
+    int live;
+    int old_count;
+    struct list_head list;
+};
+
 /*** Helpers ***/
 
 /** UID gating **/
@@ -129,6 +142,27 @@ static struct nm_node *nm_find_child(struct nm_node *parent, const char *name, s
     for (i = children->starts[bucket]; i < children->starts[bucket + 1]; i++)
         if (entries[i].hash == hash && nm_child_matches(entries[i].node, name, len))
             return entries[i].node;
+    return NULL;
+}
+
+static struct nm_node *nm_find_child_locked(struct nm_node *parent, const char *name, size_t len)
+{
+    struct nm_pending *p;
+    struct nm_child *entries;
+    u32 hash;
+    s32 i;
+
+    if (!parent) return NULL;
+    p = parent->pending;
+    if (!p) return nm_find_child(parent, name, len);
+
+    hash = nm_name_hash(name, len);
+    entries = nm_entries(p->array);
+    for (i = p->buckets[hash & (NM_PENDING_BUCKETS - 1)]; i >= 0; i = p->next[i]) {
+        struct nm_node *node = entries[i].node;
+        if (node && entries[i].hash == hash && nm_child_matches(node, name, len))
+            return node;
+    }
     return NULL;
 }
 
@@ -1855,11 +1889,90 @@ static void nm_put_pinned_path_locked(struct nm_node *node)
     }
 }
 
+static struct nm_child_array *nm_alloc_pending_array(int capacity)
+{
+    size_t sz = ALIGN(sizeof(struct nm_child_array), 8) + capacity * sizeof(struct nm_child);
+    struct nm_child_array *array = kmalloc(sz, GFP_KERNEL);
+
+    if (array) {
+        array->count = 0;
+        array->bucket_slots = 0;
+    }
+    return array;
+}
+
+static int nm_pending_begin_locked(struct nm_node *node)
+{
+    struct nm_pending *p;
+    struct nm_child_array *old;
+    int count, capacity;
+
+    if (node->pending) return 0;
+    old = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
+    count = old ? old->count : 0;
+    capacity = max(count + 1, 4);
+
+    p = kzalloc(sizeof(*p), GFP_KERNEL);
+    if (!p) return -ENOMEM;
+    p->array = nm_alloc_pending_array(capacity);
+    p->next = kmalloc_array(capacity, sizeof(*p->next), GFP_KERNEL);
+    p->buckets = kmalloc_array(NM_PENDING_BUCKETS, sizeof(*p->buckets), GFP_KERNEL);
+    if (!p->array || !p->next || !p->buckets) {
+        kfree(p->array);
+        kfree(p->next);
+        kfree(p->buckets);
+        kfree(p);
+        return -ENOMEM;
+    }
+
+    memset(p->buckets, 0xFF, NM_PENDING_BUCKETS * sizeof(*p->buckets));
+    p->array->count = count;
+    if (count) memcpy(nm_entries(p->array), nm_entries(old), count * sizeof(struct nm_child));
+    for (int i = 0; i < count; i++) {
+        struct nm_child *child = &nm_entries(p->array)[i];
+        u32 bucket = child->hash & (NM_PENDING_BUCKETS - 1);
+        p->next[i] = p->buckets[bucket];
+        p->buckets[bucket] = i;
+    }
+    p->node = node;
+    p->capacity = capacity;
+    p->live = count;
+    p->old_count = count;
+    node->pending = p;
+    atomic_inc(&node->refs);
+    list_add_tail(&p->list, &nm_pending_nodes);
+    return 0;
+}
+
+static int nm_pending_grow_locked(struct nm_pending *p)
+{
+    int capacity = p->capacity * 2;
+    struct nm_child_array *array;
+    s32 *next;
+
+    array = krealloc(p->array, ALIGN(sizeof(struct nm_child_array), 8) + capacity * sizeof(struct nm_child), GFP_KERNEL);
+    if (!array) return -ENOMEM;
+    p->array = array;
+    next = krealloc(p->next, capacity * sizeof(*next), GFP_KERNEL);
+    if (!next) return -ENOMEM;
+    /* The array may already be larger than capacity; capacity is only
+     * advanced once both allocations succeed, so a later grow retries it. */
+    p->next = next;
+    p->capacity = capacity;
+    return 0;
+}
+
 static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_array *children)
 {
     struct nm_child_array *old = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
     rcu_assign_pointer(node->children, children);
     if (!children) {
+        if (node->pending) {
+            struct nm_child *entries = nm_entries(node->pending->array);
+            for (int i = 0; i < node->pending->array->count; i++)
+                entries[i].node = NULL;
+            node->pending->live = 0;
+        }
         WRITE_ONCE(node->readdir_count, 0);
         WRITE_ONCE(node->needs_proxy_count, 0);
         nm_put_pinned_path_locked(node);
@@ -1867,7 +1980,96 @@ static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_a
     if (old) kfree_rcu(old, rcu);
 }
 
-static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_node, const char *name, size_t name_len)
+static void nm_flush_pending_children_locked(void)
+{
+    struct nm_pending *p, *tmp;
+
+    list_for_each_entry_safe(p, tmp, &nm_pending_nodes, list) {
+        struct nm_node *node = p->node;
+        struct nm_child_array *pending = p->array;
+        struct nm_child_array *final = NULL;
+        int readdir_count = 0, proxy_count = 0, old_live = 0;
+
+        if (p->live) {
+            final = nm_alloc_child_array(p->live);
+            if (final) {
+                struct nm_child *dst = nm_entries(final);
+                struct nm_child *src = nm_entries(pending);
+                if (!final->bucket_slots) {
+                    int at = 0;
+                    for (int i = 0; i < pending->count; i++)
+                        if (src[i].node) dst[at++] = src[i];
+                } else {
+                    u16 b;
+                    memset(final->starts, 0, final->bucket_slots * sizeof(u32));
+                    for (int i = 0; i < pending->count; i++)
+                        if (src[i].node) final->starts[nm_child_bucket(final, src[i].hash)]++;
+                    for (b = 1; b < final->bucket_slots; b++)
+                        final->starts[b] += final->starts[b - 1];
+                    for (int i = pending->count - 1; i >= 0; i--) {
+                        if (!src[i].node) continue;
+                        dst[--final->starts[nm_child_bucket(final, src[i].hash)]] = src[i];
+                    }
+                }
+            } else {
+                struct nm_child *src = nm_entries(pending);
+                int at = 0;
+                for (int i = 0; i < p->old_count; i++)
+                    if (src[i].node) old_live++;
+                for (int i = 0; i < pending->count; i++)
+                    if (src[i].node) src[at++] = src[i];
+                pending->count = p->live;
+                final = pending;
+            }
+        }
+        if (final) {
+            struct nm_child *entries = nm_entries(final);
+            for (int i = 0; i < final->count; i++) {
+                struct nm_node *child = entries[i].node;
+                struct nm_rule_array *rules = rcu_dereference_protected(child->rules, lockdep_is_held(&nm_mutex));
+                if (rules && nm_rules_need_readdir(child, rules)) readdir_count++;
+                if (nm_node_needs_proxy(child, rules)) proxy_count++;
+            }
+        }
+        WRITE_ONCE(node->readdir_count, readdir_count);
+        WRITE_ONCE(node->needs_proxy_count, proxy_count);
+        nm_publish_child_view_locked(node, final);
+        if (final) {
+            if (final != pending) {
+                struct nm_child *src = nm_entries(pending);
+                for (int i = p->old_count; i < pending->count; i++)
+                    if (src[i].node)
+                        nm_invalidate_cached_child(src[i].node->path, src[i].node->path_len);
+            } else {
+                struct nm_child *entries = nm_entries(final);
+                for (int i = old_live; i < final->count; i++)
+                    nm_invalidate_cached_child(entries[i].node->path, entries[i].node->path_len);
+            }
+        }
+        if (final != pending) kfree(pending);
+        node->pending = NULL;
+        kfree(p->next);
+        kfree(p->buckets);
+        list_del_init(&p->list);
+        kfree(p);
+        nm_node_put(node);
+    }
+}
+
+static void nm_child_batch_begin_locked(void)
+{
+    lockdep_assert_held(&nm_mutex);
+    nm_child_batch_depth++;
+}
+
+static void nm_child_batch_end_locked(void)
+{
+    lockdep_assert_held(&nm_mutex);
+    if (nm_child_batch_depth && !--nm_child_batch_depth)
+        nm_flush_pending_children_locked();
+}
+
+static int nm_inject_child_immediate_locked(struct nm_node *parent, struct nm_node *child_node, const char *name, size_t name_len)
 {
     struct nm_child_array *array, *old = rcu_dereference_protected(parent->children, lockdep_is_held(&nm_mutex));
     int count = old ? old->count : 0;
@@ -1899,7 +2101,40 @@ static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_
     return 0;
 }
 
-static struct nm_node *nm_delete_child_locked(struct nm_node *node, bool clear)
+static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_node, const char *name, size_t name_len)
+{
+    struct nm_pending *p;
+    struct nm_child *entries;
+    u32 hash;
+    int err, idx;
+
+    if (!nm_child_batch_depth)
+        return nm_inject_child_immediate_locked(parent, child_node, name, name_len);
+    if (unlikely(!name_len || name_len > NAME_MAX)) return -EINVAL;
+    if (nm_find_child_locked(parent, name, name_len)) return -EEXIST;
+
+    err = nm_pending_begin_locked(parent);
+    if (err) return err;
+    p = parent->pending;
+    if (p->array->count == p->capacity && (err = nm_pending_grow_locked(p)))
+        return err;
+
+    hash = nm_name_hash(name, name_len);
+    child_node->name_len = name_len;
+    child_node->name_hash = (u16)hash;
+    WRITE_ONCE(child_node->parent, parent);
+    atomic_inc(&parent->refs);
+
+    idx = p->array->count++;
+    entries = nm_entries(p->array);
+    entries[idx] = (struct nm_child){ .node = child_node, .hash = hash };
+    p->next[idx] = p->buckets[hash & (NM_PENDING_BUCKETS - 1)];
+    p->buckets[hash & (NM_PENDING_BUCKETS - 1)] = idx;
+    p->live++;
+    return 0;
+}
+
+static struct nm_node *nm_delete_child_immediate_locked(struct nm_node *node, bool clear)
 {
     struct nm_node *parent = node->parent;
     struct nm_child_array *old, *array = NULL;
@@ -1933,6 +2168,33 @@ static struct nm_node *nm_delete_child_locked(struct nm_node *node, bool clear)
         WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (array && nm_node_needs_proxy(node, rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex))))
         WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count - 1);
+    return parent;
+}
+
+static struct nm_node *nm_delete_child_locked(struct nm_node *node, bool clear)
+{
+    struct nm_node *parent = node->parent;
+    struct nm_pending *p;
+    struct nm_child *entries;
+
+    if (!parent) return NULL;
+    if (clear || !nm_child_batch_depth)
+        return nm_delete_child_immediate_locked(node, clear);
+    p = parent->pending;
+    if (!p)
+        return nm_delete_child_immediate_locked(node, clear);
+
+    entries = nm_entries(p->array);
+    {
+        u32 bucket = node->name_hash & (NM_PENDING_BUCKETS - 1);
+        for (s32 i = p->buckets[bucket]; i >= 0; i = p->next[i]) {
+            if (entries[i].node == node) {
+                entries[i].node = NULL;
+                p->live--;
+                return parent;
+            }
+        }
+    }
     return parent;
 }
 
@@ -2472,8 +2734,10 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         nm_publish_rules_locked(node, array, old);
     }
 
-    if (!attach_parent || !node->parent || rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)
-        nm_invalidate_cached_child(node->path, node->path_len);
+    if (!attach_parent || !nm_child_batch_depth) {
+        if (!attach_parent || !node->parent || rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)
+            nm_invalidate_cached_child(node->path, node->path_len);
+    }
     return 0;
 
 out_node: if (fresh) kfree(node);
@@ -2734,6 +2998,7 @@ static __no_sanitize_undefined int nm_process_payload(unsigned long user_addr, u
             buf_ptr = payload->buffer + offset;
             buf_end = payload->buffer + data_size;
             mutex_lock(&nm_mutex);
+            nm_child_batch_begin_locked();
             while (buf_ptr < buf_end) {
                 struct nm_rule_hdr h;
                 int err;
@@ -2752,6 +3017,7 @@ static __no_sanitize_undefined int nm_process_payload(unsigned long user_addr, u
                 if (err && (!payload->status || (payload->status == -EEXIST && err != -EEXIST))) payload->status = err;
                 buf_ptr += (size_t)(h.v_len + h.r_len);
             }
+            nm_child_batch_end_locked();
             mutex_unlock(&nm_mutex);
             payload->arg1 = buf_ptr - payload->buffer;
             break;

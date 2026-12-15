@@ -61,6 +61,8 @@ static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
 static u32 nm_rule_gen = 1;
+static unsigned int nm_child_batch_depth;
+static LIST_HEAD(nm_pending_nodes);
 
 static void nm_reclaim(struct work_struct *work);
 static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
@@ -134,9 +136,12 @@ struct nm_rule_array {
     struct nm_rule rules[];
 };
 
+struct nm_pending;
+
 struct nm_node {
     struct nm_rule_array __rcu *rules;
     struct nm_child_array __rcu *children;
+    struct nm_pending *pending;
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
@@ -217,6 +222,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
 static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx);
 static void nm_hijacked_put_super(struct super_block *sb);
 static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool injected);
+static void nm_invalidate_cached_child(const char *path, u16 len);
 static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
 static void nm_node_put(struct nm_node *node);
 static void nm_retire_array_locked(struct nm_rule_array *arr);
