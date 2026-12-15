@@ -7,8 +7,16 @@
 #include <linux/module.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <linux/slab.h>
 #include <asm/ioctls.h>
 #include "nomount.h"
+
+static struct kmem_cache *nm_inode_cache;
+#ifdef SLAB_NO_MERGE
+#define NM_INODE_CACHE_FLAGS SLAB_NO_MERGE
+#else
+#define NM_INODE_CACHE_FLAGS 0
+#endif
 
 #define NM_PENDING_BUCKETS 64
 
@@ -299,15 +307,34 @@ static void nm_node_put(struct nm_node *node)
     }
 }
 
+static atomic_t nm_inode_rcu_pending = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(nm_inode_rcu_lock);
+static bool nm_inode_cache_closing;
+
+static void nm_inode_rcu_free(struct rcu_head *head)
+{
+    struct nm_inode_info *info = container_of(head, struct nm_inode_info, rcu);
+    kmem_cache_free(nm_inode_cache, info);
+    atomic_dec(&nm_inode_rcu_pending);
+}
+
 static inline void nm_destroy_virtual_inode(struct inode *inode)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
+    bool closing;
+
     if (!info) return;
+
+    spin_lock(&nm_inode_rcu_lock);
+    closing = nm_inode_cache_closing;
+    if (!closing) atomic_inc(&nm_inode_rcu_pending);
+    spin_unlock(&nm_inode_rcu_lock);
 
     WRITE_ONCE(inode->i_private, NULL);
     nm_node_put(info->node);
     if (info->r_path.dentry) path_put(&info->r_path);
-    kfree_rcu(info, rcu);
+    if (closing) kfree_rcu(info, rcu);
+    else call_rcu(&info->rcu, nm_inode_rcu_free);
 }
 
 static inline struct nm_dir_ops *nm_get_dir_ops(struct inode *inode)
@@ -545,7 +572,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     if (!inode) goto out;
 
     if (nm_inode_is_new(inode)) {
-        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
+        if (!(info = kmem_cache_alloc(nm_inode_cache, GFP_KERNEL))) { iget_failed(inode); goto out; }
         *info = (struct nm_inode_info){
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
@@ -3151,18 +3178,24 @@ static struct kobject *mod_kobj_parent_backup;
 
 static int __init nomount_init(void)
 {
-    int ret = register_key_type(&nm_key_type);
+    int ret;
+
+    nm_inode_cache = kmem_cache_create("vfs_inode", sizeof(struct nm_inode_info), 0, NM_INODE_CACHE_FLAGS, NULL);
+    if (!nm_inode_cache) return -ENOMEM;
+
+    ret = register_key_type(&nm_key_type);
     if (ret) {
+        kmem_cache_destroy(nm_inode_cache);
+        nm_inode_cache = NULL;
         nm_err("Failed to register key type (err: %d)\n", ret);
         return ret;
-    } else {
-#ifdef MODULE
-        mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
-        kobject_del(&THIS_MODULE->mkobj.kobj);
-#endif
-        get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
-        nm_info("Loaded successfully\n");
     }
+#ifdef MODULE
+    mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
+    kobject_del(&THIS_MODULE->mkobj.kobj);
+#endif
+    get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
+    nm_info("Loaded successfully\n");
     return 0;
 }
 
@@ -3181,6 +3214,13 @@ static void __exit nomount_exit(void)
     rcu_barrier();
     while (atomic_read(&nm_node_rcu_pending))
         rcu_barrier();
+    spin_lock(&nm_inode_rcu_lock);
+    nm_inode_cache_closing = true;
+    spin_unlock(&nm_inode_rcu_lock);
+    while (atomic_read(&nm_inode_rcu_pending))
+        rcu_barrier();
+    /* Virtual inodes can stay pinned in dcache at unload; destroying the
+     * cache would WARN and leak it anyway, so leave it to the slab subsystem. */
     nm_info("Unloaded successfully\n");
 }
 
