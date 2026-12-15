@@ -252,6 +252,7 @@ static void nm_node_rcu_free(struct rcu_head *head)
 {
     struct nm_node *node = container_of(head, struct nm_node, rcu);
     kfree(rcu_dereference_raw(node->children));
+    kfree(node->stock_label);
     nm_node_put(node->parent);
     kfree(node);
     atomic_dec(&nm_node_rcu_pending);
@@ -1185,12 +1186,96 @@ static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 }
 
 /** Inode operations **/
+static ssize_t nm_listxattr_stock(struct nm_inode_info *info, struct nm_node *node, char *buffer, size_t size)
+{
+    struct inode *r_inode = info->r_inode;
+    char *tmp = NULL;
+    ssize_t total = 0, got;
+    size_t need = 0, out = 0;
+    bool has_label = node->stock_label != NULL;
+    bool backing_has_label = false;
+
+    if (r_inode && r_inode->i_op && r_inode->i_op->listxattr) {
+        total = r_inode->i_op->listxattr(info->r_path.dentry, NULL, 0);
+        if (total < 0) {
+            if (!has_label)
+                return total;
+            total = 0;
+        }
+        if (total > 0) {
+            tmp = kmalloc(total, GFP_KERNEL);
+            if (!tmp)
+                return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
+            got = r_inode->i_op->listxattr(info->r_path.dentry, tmp, total);
+            if (got < 0) {
+                kfree(tmp);
+                if (!has_label)
+                    return got;
+                tmp = NULL;
+                total = 0;
+            } else {
+                total = got;
+            }
+        }
+    }
+    for (ssize_t off = 0; off < total; ) {
+        const char *name = tmp + off;
+        size_t len = strlen(name) + 1;
+        if (off + (ssize_t)len > total)
+            break;
+        if (!strcmp(name, XATTR_NAME_SELINUX)) {
+            backing_has_label = true;
+            if (has_label)
+                need += len;
+        } else {
+            need += len;
+        }
+        off += len;
+    }
+    if (has_label && !backing_has_label)
+        need += sizeof(XATTR_NAME_SELINUX);
+    if (!buffer || size == 0) {
+        kfree(tmp);
+        return need;
+    }
+    if (size < need) {
+        kfree(tmp);
+        return -ERANGE;
+    }
+    for (ssize_t off = 0; off < total; ) {
+        const char *name = tmp + off;
+        size_t len = strlen(name) + 1;
+        if (off + (ssize_t)len > total)
+            break;
+        if (!strcmp(name, XATTR_NAME_SELINUX)) {
+            if (has_label) {
+                memcpy(buffer + out, name, len);
+                out += len;
+            }
+        } else {
+            memcpy(buffer + out, name, len);
+            out += len;
+        }
+        off += len;
+    }
+    if (has_label && !backing_has_label) {
+        memcpy(buffer + out, XATTR_NAME_SELINUX, sizeof(XATTR_NAME_SELINUX));
+        out += sizeof(XATTR_NAME_SELINUX);
+    }
+    kfree(tmp);
+    return out;
+}
+
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
     struct nm_inode_info *info = d_backing_inode(dentry)->i_private;
+    struct nm_node *node;
     struct inode *r_inode;
 
     if (unlikely(!info)) return -EIO;
+    node = READ_ONCE(info->node);
+    if (node && smp_load_acquire(&node->stock_valid))
+        return nm_listxattr_stock(info, node, buffer, size);
     if (!(r_inode = info->r_inode) || !r_inode->i_op->listxattr) return 0;
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
@@ -1253,6 +1338,35 @@ static void nm_stat_cache_invalidate(struct nm_inode_info *info)
     spin_unlock(&info->stat_lock);
 }
 
+static void nm_apply_stock_meta(struct kstat *stat, struct nm_inode_info *info)
+{
+    struct nm_node *node = READ_ONCE(info->node);
+    struct kstat *s;
+
+    if (!node || !smp_load_acquire(&node->stock_valid))
+        return;
+    s = &node->stock_stat;
+    if (s->ino)
+        stat->ino = s->ino;
+    stat->uid = s->uid;
+    stat->gid = s->gid;
+    stat->mode = (stat->mode & S_IFMT) | (s->mode & ~S_IFMT);
+    stat->nlink = s->nlink;
+    stat->rdev = s->rdev;
+    stat->atime = s->atime;
+    stat->mtime = s->mtime;
+    stat->ctime = s->ctime;
+    stat->btime = s->btime;
+    stat->blocks = s->blocks;
+    stat->blksize = s->blksize;
+    stat->attributes = s->attributes;
+    stat->attributes_mask = s->attributes_mask;
+    if (s->result_mask & STATX_BTIME)
+        stat->result_mask |= STATX_BTIME;
+    else
+        stat->result_mask &= ~STATX_BTIME;
+}
+
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1276,6 +1390,7 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #else
         generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
+        nm_apply_stock_meta(stat, info);
     } else {
 #ifdef AT_STATX_FORCE_SYNC
         bool force_sync = query_flags & AT_STATX_FORCE_SYNC;
@@ -1287,6 +1402,7 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
             stat->ino = v_inode->i_ino;
             stat->dev = v_inode->i_sb->s_dev;
             stat->mode = nm_visible_mode(stat->mode);
+            nm_apply_stock_meta(stat, info);
             return 0;
         }
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
@@ -1300,6 +1416,7 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
             stat->ino = v_inode->i_ino;
             stat->dev = v_inode->i_sb->s_dev;
             stat->mode = nm_visible_mode(stat->mode);
+            nm_apply_stock_meta(stat, info);
         }
     }
 
@@ -1420,13 +1537,32 @@ struct nm_xattr_proxy {
     const struct xattr_handler *orig;
 };
 
+static int nm_stock_label_get(struct nm_node *node, void *buffer, size_t size)
+{
+    u16 len;
+
+    if (!node || !smp_load_acquire(&node->stock_valid) || !node->stock_label)
+        return -ENODATA;
+    len = node->stock_label_len;
+    if (!buffer || size == 0)
+        return len;
+    if (size < len)
+        return -ERANGE;
+    memcpy(buffer, node->stock_label, len);
+    return len;
+}
+
 static int nm_xattr_get(const struct xattr_handler *handler, struct dentry *dentry, struct inode *inode, const char *name, void *buffer, size_t size FLAGS_ARG)
 {
     struct nm_xattr_proxy *proxy = container_of(handler, struct nm_xattr_proxy, fake);
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
+        struct nm_node *node = info ? READ_ONCE(info->node) : NULL;
+        const char *full_name = xattr_full_name(handler, name);
+        if (node && smp_load_acquire(&node->stock_valid) && !strcmp(full_name, XATTR_NAME_SELINUX))
+            return nm_stock_label_get(node, buffer, size);
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
-        return __vfs_getxattr(info->r_path.dentry, info->r_inode, xattr_full_name(handler, name), buffer, size FLAGS_VAL);
+        return __vfs_getxattr(info->r_path.dentry, info->r_inode, full_name, buffer, size FLAGS_VAL);
     }
 
     return proxy->orig->get(proxy->orig, dentry, inode, name, buffer, size FLAGS_VAL);
@@ -1439,8 +1575,12 @@ static int nm_xattr__get(const struct xattr_handler *handler, struct dentry *den
     struct nm_xattr_proxy *proxy = container_of(handler, struct nm_xattr_proxy, fake);
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
+        struct nm_node *node = info ? READ_ONCE(info->node) : NULL;
+        const char *full_name = xattr_full_name(handler, name);
+        if (node && smp_load_acquire(&node->stock_valid) && !strcmp(full_name, XATTR_NAME_SELINUX))
+            return nm_stock_label_get(node, buffer, size);
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
-        return __vfs_getxattr(info->r_path.dentry, info->r_inode, xattr_full_name(handler, name), buffer, size);
+        return __vfs_getxattr(info->r_path.dentry, info->r_inode, full_name, buffer, size);
     }
 
     if (proxy->orig->__get)
@@ -2280,6 +2420,146 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     path_put(&path);
 }
 
+/** Stock metadata capture **/
+struct nm_stock_meta {
+    struct kstat stat;
+    char *label;
+    u16 label_len;
+    bool valid;
+};
+
+static void nm_node_set_stock_meta(struct nm_node *node, struct nm_stock_meta *meta)
+{
+    if (!meta->valid) {
+        kfree(meta->label);
+        meta->label = NULL;
+        meta->label_len = 0;
+        return;
+    }
+    kfree(node->stock_label);
+    node->stock_stat = meta->stat;
+    node->stock_label = meta->label;
+    node->stock_label_len = meta->label_len;
+    meta->label = NULL;
+    meta->label_len = 0;
+    smp_store_release(&node->stock_valid, 1);
+}
+
+static int nm_capture_path_meta(const char *path, struct nm_stock_meta *meta, bool require_dir)
+{
+    struct path p;
+    struct inode *inode;
+    struct kstat st;
+    int len, got;
+
+    if (kern_path(path, LOOKUP_FOLLOW, &p))
+        return -ENOENT;
+    inode = d_backing_inode(p.dentry);
+    if (!inode || (require_dir && !S_ISDIR(inode->i_mode))) {
+        path_put(&p);
+        return -ENOENT;
+    }
+    memset(&st, 0, sizeof(st));
+    if (vfs_getattr_nosec(&p, &st, STATX_BASIC_STATS | STATX_BTIME, 0)) {
+        path_put(&p);
+        return -EIO;
+    }
+    meta->stat = st;
+    meta->valid = true;
+    len = __vfs_getxattr(p.dentry, inode, XATTR_NAME_SELINUX, NULL, 0 FLAGS_VAL);
+    if (len > 0 && len <= 0xFFFF) {
+        char *buf = kmalloc(len, GFP_KERNEL);
+        if (buf) {
+            got = __vfs_getxattr(p.dentry, inode, XATTR_NAME_SELINUX, buf, len FLAGS_VAL);
+            if (got > 0) {
+                meta->label = buf;
+                meta->label_len = (u16)got;
+            } else {
+                kfree(buf);
+            }
+        }
+    }
+    path_put(&p);
+    return 0;
+}
+
+static int nm_capture_template(const char *path, struct nm_stock_meta *meta)
+{
+    char *buf = kstrdup(path, GFP_KERNEL);
+    int err = -ENOENT;
+
+    if (!buf)
+        return -ENOMEM;
+    for (;;) {
+        err = nm_capture_path_meta(buf, meta, true);
+        if (!err)
+            break;
+        char *slash = strrchr(buf, '/');
+        if (!slash || slash == buf) {
+            if (!strcmp(buf, "/"))
+                break;
+            buf[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+    }
+    kfree(buf);
+    return err;
+}
+
+static void nm_capture_rule_meta(const char *v_path, u16 v_len, struct nm_rule *rule, struct nm_stock_meta *meta)
+{
+    char *v_buf = kmemdup_nul(v_path, v_len, GFP_KERNEL);
+    struct inode *bi;
+
+    memset(meta, 0, sizeof(*meta));
+    if (!v_buf)
+        return;
+    if (nm_capture_path_meta(v_buf, meta, false) == 0) {
+        kfree(v_buf);
+        return;
+    }
+    if (nm_capture_template(v_buf, meta) != 0) {
+        memset(&meta->stat, 0, sizeof(meta->stat));
+        meta->stat.uid = GLOBAL_ROOT_UID;
+        meta->stat.gid = GLOBAL_ROOT_GID;
+        meta->valid = true;
+    }
+    bi = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
+    if (bi) {
+        meta->stat.mode = bi->i_mode;
+        meta->stat.nlink = S_ISDIR(bi->i_mode) ? 2 : 1;
+        meta->stat.rdev = bi->i_rdev;
+        meta->stat.blocks = bi->i_blocks;
+        meta->stat.size = i_size_read(bi);
+    } else {
+        bool is_dir = !!(rule->flags & NM_FLAG_IS_DIR);
+        meta->stat.mode = is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+        meta->stat.nlink = is_dir ? 2 : 1;
+        meta->stat.blocks = is_dir ? 8 : 0;
+        meta->stat.size = is_dir ? 4096 : 0;
+    }
+    meta->stat.ino = 0;
+    meta->valid = true;
+    kfree(v_buf);
+}
+
+static void nm_capture_virtual_dir_meta(const char *path, struct nm_stock_meta *meta)
+{
+    memset(meta, 0, sizeof(*meta));
+    if (nm_capture_template(path, meta) != 0) {
+        memset(&meta->stat, 0, sizeof(meta->stat));
+        meta->stat.uid = GLOBAL_ROOT_UID;
+        meta->stat.gid = GLOBAL_ROOT_GID;
+    }
+    meta->stat.mode = S_IFDIR | 0755;
+    meta->stat.nlink = 2;
+    meta->stat.blocks = 8;
+    meta->stat.size = 4096;
+    meta->stat.ino = 0;
+    meta->valid = true;
+}
+
 /** Virtual topology generation **/
 static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid)
 {
@@ -2396,6 +2676,14 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
 
         parent = nm_alloc_node(target->path, p_len, hash);
         if (IS_ERR(parent)) { err = PTR_ERR(parent); break; }
+        {
+            struct nm_stock_meta meta;
+            char saved = target->path[p_len];
+            target->path[p_len] = '\0';
+            nm_capture_virtual_dir_meta(target->path, &meta);
+            target->path[p_len] = saved;
+            nm_node_set_stock_meta(parent, &meta);
+        }
         RCU_INIT_POINTER(parent->rules, &nm_virtual_parent_rules);
 
         hlist_add_head(&parent->ht_node, &pending);
@@ -2517,6 +2805,14 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     array->rules[j++] = new_rule;
     for (int i = pos + replace; i < count; i++, j++) nm_copy_rule(&array->rules[j], &old->rules[i]);
     array->uid_count = new_count - (!array->rules[0].target_uid && !array->rules[0].uid_end);
+
+    if (fresh || !smp_load_acquire(&node->stock_valid)) {
+        struct nm_stock_meta meta;
+        nm_capture_rule_meta(v_path, v_len, &new_rule, &meta);
+        if (meta.valid && fresh && meta.stat.ino)
+            node->v_ino = meta.stat.ino;
+        nm_node_set_stock_meta(node, &meta);
+    }
 
     if (attach_parent) {
         rcu_assign_pointer(node->rules, array);

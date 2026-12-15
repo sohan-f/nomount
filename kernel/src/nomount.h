@@ -154,6 +154,10 @@ struct nm_node {
     u16 name_hash;
     u8 flags;
     u8 needs_proxy_count;
+    u8 stock_valid;
+    u16 stock_label_len;
+    char *stock_label;
+    struct kstat stock_stat;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
