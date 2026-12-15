@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
+#include <linux/wait.h>
 #include <asm/ioctls.h>
 #include "nomount.h"
 
@@ -17,6 +18,9 @@ static struct kmem_cache *nm_inode_cache;
 #else
 #define NM_INODE_CACHE_FLAGS 0
 #endif
+static atomic_t nm_open_count = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(nm_open_wait);
+static bool nm_exiting;
 
 #define NM_PENDING_BUCKETS 64
 
@@ -1051,12 +1055,32 @@ static int noinline nm_open_real_file(struct inode *inode, struct file *file, st
     return 0;
 }
 
+static bool nm_open_enter(void)
+{
+    if (unlikely(READ_ONCE(nm_exiting))) return false;
+    atomic_inc(&nm_open_count);
+    smp_mb__after_atomic();
+    if (unlikely(READ_ONCE(nm_exiting))) {
+        if (atomic_dec_and_test(&nm_open_count)) wake_up_all(&nm_open_wait);
+        return false;
+    }
+    return true;
+}
+
+static void nm_open_leave(void)
+{
+    if (atomic_dec_and_test(&nm_open_count) && unlikely(READ_ONCE(nm_exiting)))
+        wake_up_all(&nm_open_wait);
+}
+
 static int nm_open(struct inode *inode, struct file *file)
 {
     struct nm_inode_info *info = inode->i_private;
     struct inode *r_inode;
+    int ret;
 
     if (unlikely(!info)) return -ENODEV;
+    if (!nm_open_enter()) return -ENODEV;
     if (unlikely(!info->r_path.dentry)) {
         file->private_data = NULL;
         return 0;
@@ -1068,7 +1092,9 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    return nm_open_real_file(inode, file, info);
+    ret = nm_open_real_file(inode, file, info);
+    if (ret) nm_open_leave();
+    return ret;
 }
 
 static int noinline nm_release_real_file(struct file *file)
@@ -1080,9 +1106,10 @@ static int noinline nm_release_real_file(struct file *file)
 
 static int nm_release(struct inode *inode, struct file *file)
 {
-    if (likely(!file->private_data))
-        return 0;
-    return nm_release_real_file(file);
+    int ret = 0;
+    if (file->private_data) ret = nm_release_real_file(file);
+    nm_open_leave();
+    return ret;
 }
 
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
@@ -1501,7 +1528,6 @@ static const struct dentry_operations nm_dops = {
 /** Ops tables **/
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static const struct file_operations nm_file_fops_mmap_prepare = {
-    .owner = THIS_MODULE,
     .llseek = nm_llseek,
     .open = nm_open,
     .release = nm_release,
@@ -1519,7 +1545,6 @@ static const struct file_operations nm_file_fops_mmap_prepare = {
 #endif
 
 static const struct file_operations nm_file_fops = {
-    .owner = THIS_MODULE,
     .llseek = nm_llseek,
     .open = nm_open,
     .release = nm_release,
@@ -1543,7 +1568,6 @@ static const struct inode_operations nm_file_iops = {
 };
 
 static const struct file_operations nm_dir_fops = {
-    .owner = THIS_MODULE,
     .open = nm_open,
     .release = nm_release,
     .llseek = default_llseek,
@@ -3201,6 +3225,10 @@ static int __init nomount_init(void)
 
 static void __exit nomount_exit(void)
 {
+    /* rmmod blocks until every open virtual file is closed. */
+    WRITE_ONCE(nm_exiting, true);
+    smp_mb();
+    wait_event(nm_open_wait, atomic_read(&nm_open_count) == 0);
 #ifdef MODULE
     if (!THIS_MODULE->mkobj.kobj.state_in_sysfs) {
         int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
