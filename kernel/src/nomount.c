@@ -844,7 +844,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     struct nm_rule_info rule_info;
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
-    bool found = false, has_node = false, sb_pseudo = false;
+    bool found = false, has_node = false, sb_pseudo = false, uid_blocked = false;
 
     rcu_read_lock();
     orig_iop = rcu_dereference(dir->i_op);
@@ -856,7 +856,8 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         has_node = node != NULL;
         if (has_node) {
             uid_t fsuid = current_fsuid().val;
-            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+            uid_blocked = nm_is_uid_blocked_rcu(fsuid);
+            if (likely(!uid_blocked)) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
         }
     }
     rcu_read_unlock();
@@ -866,8 +867,11 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
 
     if (likely(orig_iop && orig_iop->lookup)) {
         target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;
-        if (likely(!IS_ERR(target)) && has_node && !sb_pseudo)
-            nm_hijack_dentry_ops(dir, target, false);
+        if (likely(!IS_ERR(target)) && has_node && !sb_pseudo) {
+            if (uid_blocked && READ_ONCE(target->d_inode)) {
+                if (!d_mountpoint(target)) d_drop(target);
+            } else nm_hijack_dentry_ops(dir, target, false);
+        }
         return res;
     }
     return ERR_PTR(-EOPNOTSUPP);
@@ -1427,7 +1431,17 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
             .key = (unsigned long)backing,
             .backing_child = true,
         };
-        return nm_materialize_rule(dir, dentry, &rule_info, flags);
+        {
+            struct dentry *res = nm_materialize_rule(dir, dentry, &rule_info, flags);
+            if (uid_blocked) {
+                if (!IS_ERR_OR_NULL(res)) {
+                    if (!d_mountpoint(res)) d_drop(res);
+                } else if (!res && !d_mountpoint(dentry)) {
+                    d_drop(dentry);
+                }
+            }
+            return res;
+        }
     }
 
 negative_dentry:
