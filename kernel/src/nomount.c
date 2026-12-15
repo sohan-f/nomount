@@ -142,6 +142,7 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
     out->r_path = rule->r_path;
     out->key = (unsigned long)node;
     out->node = (rule->flags & NM_FLAG_WHITEOUT) ? NULL : node;
+    out->backing_child = false;
     if (out->node) atomic_inc(&out->node->refs);
     if (out->r_path.dentry) path_get(&out->r_path);
     return true;
@@ -661,7 +662,7 @@ emit_virtual:
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
-    struct nm_rule_info rule_info = {0};
+    struct nm_rule_info rule_info;
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
     bool found = false, has_node = false, sb_pseudo = false;
@@ -1178,7 +1179,7 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     struct nm_inode_info *info = dir->i_private;
-    struct nm_rule_info rule_info = {0};
+    struct nm_rule_info rule_info;
     struct inode *r_dir;
     struct nm_node *node;
     uid_t fsuid;
