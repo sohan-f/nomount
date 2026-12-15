@@ -528,10 +528,23 @@ out:
 }
 
 /** Iterate / Readdir **/
+#define NM_SMALL_SHADOW_MAX 8
+#define NM_SMALL_SHADOW_BYTES 512
+#define NM_SMALL_SHADOW_CHILDREN_MAX 64
+
+struct nm_small_shadow {
+    u8 count;
+    u8 overflow;
+    u16 off[NM_SMALL_SHADOW_MAX];
+    u8 len[NM_SMALL_SHADOW_MAX];
+    char buf[NM_SMALL_SHADOW_BYTES];
+};
+
 struct nm_proxy_ctx {
     struct dir_context ctx;
     struct dir_context *orig_ctx;
     struct nm_node *dir_node;
+    const struct nm_small_shadow *shadow;
     uid_t fsuid;
     bool emitted;
     bool native_view;
@@ -542,6 +555,54 @@ static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->flags || !S_ISREG(d_backing_inode(rule->r_path.dentry)->i_mode);
 }
 
+static void nm_build_small_shadow(struct nm_small_shadow *shadow, struct nm_node *dir_node,
+                                  uid_t fsuid, bool native_view)
+{
+    struct nm_child_array *array;
+    u32 used = 0;
+
+    shadow->count = 0;
+    shadow->overflow = 0;
+    if (!dir_node) return;
+
+    rcu_read_lock();
+    array = rcu_dereference(dir_node->children);
+    if (array && array->count > NM_SMALL_SHADOW_CHILDREN_MAX) {
+        shadow->overflow = 1;
+    } else if (array) {
+        for (int i = 0; i < array->count; i++) {
+            struct nm_node *node = nm_entries(array)[i].node;
+            struct nm_rule *rule = nm_select_rule(node, fsuid);
+            u16 len;
+
+            if (!rule || (native_view && !nm_rule_needs_readdir(node, rule)))
+                continue;
+            len = node->name_len;
+            if (len > NAME_MAX || shadow->count >= NM_SMALL_SHADOW_MAX ||
+                used + len > NM_SMALL_SHADOW_BYTES) {
+                shadow->overflow = 1;
+                break;
+            }
+            shadow->off[shadow->count] = used;
+            shadow->len[shadow->count] = (u8)len;
+            memcpy(shadow->buf + used, nm_node_name(node), len);
+            used += len;
+            shadow->count++;
+        }
+    }
+    rcu_read_unlock();
+}
+
+static bool nm_small_shadow_match(const struct nm_small_shadow *shadow, const char *name, int namelen)
+{
+    for (u8 i = 0; i < shadow->count; i++) {
+        if (shadow->len[i] == namelen && shadow->buf[shadow->off[i]] == name[0] &&
+            !memcmp(shadow->buf + shadow->off[i], name, namelen))
+            return true;
+    }
+    return false;
+}
+
 static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, int namelen, loff_t offset, u64 ino, unsigned int d_type)
 {
     struct nm_proxy_ctx *proxy = container_of(ctx, struct nm_proxy_ctx, ctx);
@@ -549,12 +610,19 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     NM_ACTOR_RET ret;
 
     if (likely(namelen > 0 && !(namelen <= 2 && name[0] == '.' && (namelen == 1 || name[1] == '.')))) {
-        rcu_guard();
-        struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
-        struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
-        if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(node, rule)))) {
-            proxy->ctx.pos = offset;
-            return NM_ACTOR_CONTINUE;
+        if (proxy->shadow) {
+            if (unlikely(nm_small_shadow_match(proxy->shadow, name, namelen))) {
+                proxy->ctx.pos = offset;
+                return NM_ACTOR_CONTINUE;
+            }
+        } else {
+            rcu_guard();
+            struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
+            struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
+            if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(node, rule)))) {
+                proxy->ctx.pos = offset;
+                return NM_ACTOR_CONTINUE;
+            }
         }
     }
 
@@ -671,9 +739,15 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         goto emit_virtual;
     }
 
+    struct nm_small_shadow shadow;
+    const struct nm_small_shadow *shadow_ptr = NULL;
+    if (READ_ONCE(dir_node->readdir_count) <= NM_SMALL_SHADOW_MAX) {
+        nm_build_small_shadow(&shadow, dir_node, fsuid, native_view);
+        if (!shadow.overflow) shadow_ptr = &shadow;
+    }
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
-        .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view,
+        .dir_node = dir_node, .shadow = shadow_ptr, .fsuid = fsuid, .native_view = native_view,
     };
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
