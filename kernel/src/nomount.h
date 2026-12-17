@@ -16,6 +16,7 @@
 #include <linux/highmem.h>
 #include <linux/jump_label.h>
 #include <linux/random.h>
+#include <linux/srcu.h>
 #include <linux/version.h>
 #include <linux/compat.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -60,6 +61,7 @@ static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
+DEFINE_STATIC_SRCU(nm_lifecycle_srcu);
 
 static void nm_reclaim(struct work_struct *work);
 static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
@@ -217,7 +219,7 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
 static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
 static void nm_node_put(struct nm_node *node);
 static void nm_retire_array_locked(struct nm_rule_array *arr);
-static void nm_shutdown_release(void);
+static void nm_shutdown_release(int wait);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
 

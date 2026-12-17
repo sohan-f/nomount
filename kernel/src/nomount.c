@@ -69,6 +69,24 @@ static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
     return blocked;
 }
 
+static __always_inline int nm_materialization_enter(void)
+{
+    int idx;
+
+    if (likely(!READ_ONCE(nm_shutdown_released))) {
+        idx = srcu_read_lock(&nm_lifecycle_srcu);
+        if (likely(!READ_ONCE(nm_shutdown_released)))
+            return idx;
+        srcu_read_unlock(&nm_lifecycle_srcu, idx);
+    }
+    return -1;
+}
+
+static __always_inline void nm_materialization_exit(int idx)
+{
+    srcu_read_unlock(&nm_lifecycle_srcu, idx);
+}
+
 /** Node and rule lookup **/
 static __always_inline bool nm_child_matches(struct nm_node *node, const char *name, size_t len)
 {
@@ -665,6 +683,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
     bool found = false, has_node = false, sb_pseudo = false;
+    int materialization = -1;
 
     rcu_read_lock();
     orig_iop = rcu_dereference(dir->i_op);
@@ -676,13 +695,20 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         has_node = node != NULL;
         if (has_node) {
             uid_t fsuid = current_fsuid().val;
-            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+            if (likely(!nm_is_uid_blocked_rcu(fsuid) &&
+                       (materialization = nm_materialization_enter()) >= 0))
+                found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
         }
     }
     rcu_read_unlock();
 
-    if (found)
-        return nm_materialize_rule(dir, dentry, &rule_info, flags);
+    if (found) {
+        res = nm_materialize_rule(dir, dentry, &rule_info, flags);
+        nm_materialization_exit(materialization);
+        return res;
+    }
+    if (materialization >= 0)
+        nm_materialization_exit(materialization);
 
     if (likely(orig_iop && orig_iop->lookup)) {
         target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;
@@ -867,7 +893,12 @@ static void nm_hijacked_put_super(struct super_block *sb)
 /** File operations **/
 static int noinline nm_open_real_file(struct inode *inode, struct file *file, struct nm_inode_info *info)
 {
-    struct file *real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
+    struct file *real_file;
+    int materialization = nm_materialization_enter();
+    if (materialization < 0) return -ESHUTDOWN;
+
+    real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
+    nm_materialization_exit(materialization);
     if (IS_ERR(real_file)) return PTR_ERR(real_file);
 
     if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
@@ -1183,6 +1214,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     struct nm_node *node;
     uid_t fsuid;
     bool uid_blocked = false, found = false, have_uid = false;
+    int materialization = -1;
 
     if (unlikely(!info))
         goto negative_dentry;
@@ -1192,10 +1224,17 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     if (node) {
         uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
         have_uid = true;
-        if (!uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+        if (!uid_blocked && (materialization = nm_materialization_enter()) >= 0)
+            found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
     }
     rcu_read_unlock();
-    if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
+    if (found) {
+        struct dentry *res = nm_materialize_rule(dir, dentry, &rule_info, flags);
+        nm_materialization_exit(materialization);
+        return res;
+    }
+    if (materialization >= 0)
+        nm_materialization_exit(materialization);
 
     if (info->opaque) {
         if (!have_uid) uid_blocked = nm_is_uid_blocked(current_fsuid().val);
@@ -1206,7 +1245,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
         goto negative_dentry;
     if (!(r_dir = info->r_inode) || !r_dir->i_op || !r_dir->i_op->lookup) return ERR_PTR(-EOPNOTSUPP);
     {
-        struct dentry *backing;
+        struct dentry *backing, *res;
 
         if (IS_ERR((backing = nm_lookup_one_len_unlocked(dentry->d_name.name, info->r_path.dentry, dentry->d_name.len))))
             return backing;
@@ -1218,13 +1257,20 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
             dput(backing);
             return ERR_PTR(-ELOOP);
         }
+        materialization = nm_materialization_enter();
+        if (materialization < 0) {
+            dput(backing);
+            goto negative_dentry;
+        }
         rule_info = (struct nm_rule_info){
             .r_path = { .mnt = mntget(info->r_path.mnt), .dentry = backing },
             .v_ino = d_inode(backing)->i_ino,
             .key = (unsigned long)backing,
             .backing_child = true,
         };
-        return nm_materialize_rule(dir, dentry, &rule_info, flags);
+        res = nm_materialize_rule(dir, dentry, &rule_info, flags);
+        nm_materialization_exit(materialization);
+        return res;
     }
 
 negative_dentry:
@@ -1290,7 +1336,7 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
 static int nm_shutdown_sync_fs(struct super_block *sb, int wait)
 {
     struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op));
-    if (current->pid == 1) nm_shutdown_release();
+    if (current->pid == 1) nm_shutdown_release(wait);
     if (nm_sop && nm_sop->orig_sop && nm_sop->orig_sop->sync_fs)
         return nm_sop->orig_sop->sync_fs(sb, wait);
     return 0;
@@ -2001,12 +2047,28 @@ static void nm_reclaim(struct work_struct *work)
     }
 }
 
-static void nm_shutdown_release(void)
+static void nm_shutdown_drain(void)
 {
-    if (READ_ONCE(nm_shutdown_released)) return;
-    WRITE_ONCE(nm_shutdown_released, true);
-    nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES);
+    synchronize_srcu(&nm_lifecycle_srcu);
+    nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
     flush_work(&nm_reclaim_work);
+}
+
+static void nm_shutdown_workfn(struct work_struct *work)
+{
+    nm_shutdown_drain();
+}
+
+static DECLARE_WORK(nm_shutdown_work, nm_shutdown_workfn);
+
+static void nm_shutdown_release(int wait)
+{
+    if (!READ_ONCE(nm_shutdown_released)) {
+        WRITE_ONCE(nm_shutdown_released, true);
+        smp_mb();
+        schedule_work(&nm_shutdown_work);
+    }
+    if (wait) flush_work(&nm_shutdown_work);
 }
 
 
