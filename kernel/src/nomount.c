@@ -1,5 +1,6 @@
 #include <linux/init.h>
 #include <linux/fs.h>
+#include <linux/fiemap.h>
 #include <linux/file.h>
 #include <linux/namei.h>
 #include <linux/cred.h>
@@ -1110,6 +1111,34 @@ static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
     return real_file->f_op->fsync(real_file, start, end, datasync);
 }
 
+static int nm_mmap(struct file *file, struct vm_area_struct *vma)
+{
+    struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+    struct file *real_file = file->private_data, *tmp = NULL;
+    int materialization, ret;
+
+    if (!real_file) {
+        ret = generic_file_mmap(file, vma);
+        if (ret != -ENOEXEC) return ret;
+        if (!info || !info->r_path.dentry) return ret;
+        materialization = nm_materialization_enter();
+        if (materialization < 0) return -ESHUTDOWN;
+        tmp = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
+        nm_materialization_exit(materialization);
+        if (IS_ERR(tmp)) return PTR_ERR(tmp);
+        real_file = tmp;
+    }
+    if (!real_file->f_op || !real_file->f_op->mmap) {
+        if (tmp) fput(tmp);
+        return generic_file_mmap(file, vma);
+    }
+    vma->vm_file = real_file;
+    ret = real_file->f_op->mmap(real_file, vma);
+    vma->vm_file = file;
+    if (tmp) fput(tmp);
+    return ret;
+}
+
 /** Inode operations **/
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
@@ -1119,6 +1148,16 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     if (unlikely(!info)) return -EIO;
     if (!(r_inode = info->r_inode) || !r_inode->i_op->listxattr) return 0;
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
+}
+
+static int nm_fiemap(struct inode *inode, struct fiemap_extent_info *info, u64 start, u64 len)
+{
+    struct nm_inode_info *nm_info = READ_ONCE(inode->i_private);
+    struct inode *r_inode;
+
+    if (!nm_info || !(r_inode = nm_info->r_inode) || !r_inode->i_op || !r_inode->i_op->fiemap)
+        return -EOPNOTSUPP;
+    return r_inode->i_op->fiemap(r_inode, info, start, len);
 }
 
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
@@ -1395,7 +1434,7 @@ static const struct file_operations nm_file_fops = {
     .release = nm_release,
     .read_iter = nm_read_iter,
     .write_iter = nm_write_iter,
-    .mmap = generic_file_mmap,
+    .mmap = nm_mmap,
     .unlocked_ioctl = nm_unlocked_ioctl,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nm_compat_ioctl,
@@ -1410,6 +1449,7 @@ static const struct inode_operations nm_file_iops = {
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
     .get_link = nm_get_link,
+    .fiemap = nm_fiemap,
 };
 
 static const struct file_operations nm_dir_fops = {

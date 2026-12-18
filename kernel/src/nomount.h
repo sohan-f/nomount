@@ -531,7 +531,8 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
 
 static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
 {
-    if (!info->direct_ok || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+    /* Kernel consumers unwrap overlayfs files via file->private_data; it must point at the real backing file there. */
+    if (!info->direct_ok || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
 
     return true;
