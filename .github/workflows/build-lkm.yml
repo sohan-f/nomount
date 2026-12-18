@@ -182,6 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           install -Dm644 "$SRC_DIR/nomount.ko" "$ARTIFACT"
+          install -Dm644 "$SRC_DIR/sc_sim.ko" "artifacts/sc_sim-${{ matrix.kmi }}.ko"
           llvm-strip --strip-unneeded -R .BTF "$ARTIFACT"
           ls -lh "$ARTIFACT"
 
@@ -190,3 +191,8 @@ jobs:
         with:
           name: nomount-${{ matrix.kmi }}${{ matrix.arch == 'x86_64' && '-x86_64' || '' }}
           path: ${{ env.ARTIFACT }}
+      - name: Upload sc_sim module
+        uses: actions/upload-artifact@v7
+        with:
+          name: sc-sim-${{ matrix.kmi }}${{ matrix.arch == 'x86_64' && '-x86_64' || '' }}
+          path: artifacts/sc_sim-${{ matrix.kmi }}.ko
