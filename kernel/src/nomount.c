@@ -1079,6 +1079,26 @@ static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
     return real_file->f_op->fsync(real_file, start, end, datasync);
 }
 
+static long nm_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+{
+    struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+    struct file *real_file = file->private_data;
+    long ret;
+
+    if (real_file) {
+        if (!real_file->f_op || !real_file->f_op->fallocate) return -EOPNOTSUPP;
+        return real_file->f_op->fallocate(real_file, mode, offset, len);
+    }
+    if (info && info->r_path.dentry) {
+        struct file *target_filp = dentry_open(&info->r_path, (file->f_flags & ~O_ACCMODE) | O_LARGEFILE, file->f_cred);
+        if (IS_ERR(target_filp)) return PTR_ERR(target_filp);
+        ret = (target_filp->f_op && target_filp->f_op->fallocate) ? target_filp->f_op->fallocate(target_filp, mode, offset, len) : -EOPNOTSUPP;
+        fput(target_filp);
+        return ret;
+    }
+    return -EOPNOTSUPP;
+}
+
 /** Inode operations **/
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
@@ -1339,6 +1359,7 @@ static const struct file_operations nm_file_fops_mmap_prepare = {
     .splice_read = nm_splice_read,
     .splice_write = nm_splice_write,
     .fsync = nm_fsync,
+    .fallocate = nm_fallocate,
 };
 #endif
 
@@ -1357,6 +1378,7 @@ static const struct file_operations nm_file_fops = {
     .splice_read = nm_splice_read,
     .splice_write = nm_splice_write,
     .fsync = nm_fsync,
+    .fallocate = nm_fallocate,
 };
 
 static const struct inode_operations nm_file_iops = {
