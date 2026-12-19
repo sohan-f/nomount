@@ -6,6 +6,7 @@
  * fdget() resolves against the writer's fd table, like file_store.
  */
 #include <linux/file.h>
+#include <linux/falloc.h>
 #include <linux/fs.h>
 #include <linux/magic.h>
 #include <linux/module.h>
@@ -40,6 +41,32 @@ static ssize_t sc_sim_write(struct file *file, const char __user *buf,
 	if (copy_from_user(kbuf, buf, len))
 		return -EFAULT;
 	kbuf[len] = '\0';
+
+	if (kbuf[0] == 'F' || kbuf[0] == 'X') {
+		char mode = kbuf[0];
+
+		ret = kstrtouint(kbuf + 1, 10, &fd);
+		if (ret)
+			return ret;
+		f = fdget(fd);
+		if (!f.file)
+			return -EBADF;
+		if (mode == 'F') {
+			pr_info("sc_sim: fd=%u f_op=%p fallocate=%p\n",
+				fd, f.file->f_op,
+				f.file->f_op ? f.file->f_op->fallocate : NULL);
+			if (!f.file->f_op || !f.file->f_op->fallocate)
+				pr_info("sc_sim: NULL-FALLOCATE fd=%u\n", fd);
+		} else {
+			ret = f.file->f_op->fallocate(f.file,
+						      FALLOC_FL_KEEP_SIZE,
+						      0, 4096);
+			pr_info("sc_sim: fallocate returned %d fd=%u\n",
+				ret, fd);
+		}
+		fdput(f);
+		return len;
+	}
 
 	ret = kstrtouint(kbuf, 10, &fd);
 	if (ret)
