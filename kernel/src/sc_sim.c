@@ -5,6 +5,7 @@
  * Write an fd number to /proc/sc_sim; runs in the writer's context so
  * fdget() resolves against the writer's fd table, like file_store.
  */
+#include <linux/compat.h>
 #include <linux/file.h>
 #include <linux/falloc.h>
 #include <linux/fs.h>
@@ -41,6 +42,35 @@ static ssize_t sc_sim_write(struct file *file, const char __user *buf,
 	if (copy_from_user(kbuf, buf, len))
 		return -EFAULT;
 	kbuf[len] = '\0';
+
+	if (kbuf[0] == 'P') {
+		int __user *buf;
+		int set = 1;
+
+		ret = kstrtouint(kbuf + 1, 10, &fd);
+		if (ret)
+			return ret;
+		f = fdget(fd);
+		if (!f.file)
+			return -EBADF;
+		if (!f.file->f_op || !f.file->f_op->unlocked_ioctl) {
+			pr_info("sc_sim: NULL-IOCTL fd=%u\n", fd);
+		} else {
+			buf = compat_alloc_user_space(sizeof(int));
+			if (!buf) {
+				ret = -ENOMEM;
+			} else {
+				copy_to_user(buf, &set, sizeof(int));
+				ret = f.file->f_op->unlocked_ioctl(
+					f.file,
+					_IOW(0xf5, 13, __u32),
+					(unsigned long)buf);
+			}
+			pr_info("sc_sim: pin fd=%u ret=%d\n", fd, ret);
+		}
+		fdput(f);
+		return len;
+	}
 
 	if (kbuf[0] == 'F' || kbuf[0] == 'X') {
 		char mode = kbuf[0];
