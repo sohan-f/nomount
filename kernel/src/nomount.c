@@ -237,7 +237,7 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
     if (likely(d == READ_ONCE(rule->r_path.dentry)))
-        return true;
+        return nm_inode_matches_attrs(inode, r_inode);
     if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
               d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;
