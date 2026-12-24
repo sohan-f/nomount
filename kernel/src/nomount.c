@@ -2035,7 +2035,8 @@ static struct nm_node *nm_alloc_node(const char *path, u16 len, u32 hash)
     memcpy(node->path, path, len);
     node->path_len = len;
     node->path_hash = hash;
-    node->v_ino = hash;
+    node->v_ino = hash & 0xFFFFFF;
+    if (!node->v_ino) node->v_ino = 1;
     return node;
 }
 
