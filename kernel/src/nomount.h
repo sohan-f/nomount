@@ -102,6 +102,7 @@ struct nm_inode_info {
     bool opaque;
     bool backing_child;
     bool direct_ok;
+    bool erofs;
     struct rcu_head rcu;
 };
 
@@ -528,14 +529,19 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
     return false;
 }
 
+static inline bool nm_is_erofs_sb(struct super_block *sb)
+{
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+    return sb->s_magic == EROFS_SUPER_MAGIC_V1;
+#else
+    (void)sb;
+    return false;
+#endif
+}
+
 static inline bool nm_is_immutable_fs(struct super_block *sb)
 {
-    unsigned long m = sb->s_magic;
-    return m == SQUASHFS_MAGIC
-#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
-        || m == EROFS_SUPER_MAGIC_V1
-#endif
-        ;
+    return sb->s_magic == SQUASHFS_MAGIC || nm_is_erofs_sb(sb);
 }
 
 static bool nm_is_pseudo_fs(struct super_block *sb)

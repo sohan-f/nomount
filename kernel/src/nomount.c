@@ -508,6 +508,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
             .backing_child = rule_info->backing_child,
+            .erofs = nm_is_erofs_sb(dir->i_sb),
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
         unlock_new_inode(inode);
@@ -1175,6 +1176,24 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
     struct inode *inode = file_inode(filp);
     struct nm_inode_info *info = inode->i_private;
     struct file *real_file = filp->private_data;
+
+    if (nm_inode_is_virtual(inode) && info && info->erofs &&
+        ((!compat && cmd == FS_IOC_GETFLAGS)
+#ifdef CONFIG_COMPAT
+         || (compat && (cmd == FS_IOC32_GETFLAGS || cmd == FS_IOC_GETFLAGS))
+#endif
+        )) {
+        unsigned int eflags = FS_IMMUTABLE_FL;
+#ifdef FS_VERITY_FL
+        if (IS_VERITY(inode)) eflags |= FS_VERITY_FL;
+#endif
+        if (!compat && cmd == FS_IOC_GETFLAGS)
+            return put_user(eflags, (int __user *)arg);
+#ifdef CONFIG_COMPAT
+        if (compat && cmd == FS_IOC32_GETFLAGS)
+            return put_user(eflags, (compat_uint_t __user *)arg);
+#endif
+    }
     if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);
 
     switch (cmd) {
@@ -1302,6 +1321,29 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
+static void nm_erofs_stat_fixup(struct kstat *stat)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+    u32 pre = 0;
+#ifdef STATX_ATTR_AUTOMOUNT
+    pre |= STATX_ATTR_AUTOMOUNT;
+#endif
+#ifdef STATX_ATTR_DAX
+    pre |= STATX_ATTR_DAX;
+#endif
+#ifdef STATX_ATTR_VERITY
+    pre |= STATX_ATTR_VERITY;
+#endif
+
+    stat->attributes = (stat->attributes & (pre | STATX_ATTR_COMPRESSED)) | STATX_ATTR_IMMUTABLE;
+    stat->attributes_mask = (stat->attributes_mask & pre) | pre |
+                            STATX_ATTR_COMPRESSED | STATX_ATTR_IMMUTABLE;
+    stat->result_mask &= ~STATX_BTIME;
+    stat->btime = (struct timespec64){ };
+    stat->atime.tv_nsec = stat->mtime.tv_nsec = stat->ctime.tv_nsec = 0;
+#endif
+}
+
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1335,6 +1377,8 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         }
     }
 
+    if (likely(res == 0) && info->erofs)
+        nm_erofs_stat_fixup(stat);
     return res;
 }
 
