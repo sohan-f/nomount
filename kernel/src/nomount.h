@@ -48,6 +48,7 @@
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
 #define NM_NODE_DIR_DELTA (1 << 6)
+#define NM_NODE_NO_LEX_SNAP (1 << 7)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -136,9 +137,39 @@ struct nm_rule_array {
     struct nm_rule rules[];
 };
 
+struct nm_node;
+
+struct nm_snap_ent {
+    u64 ino;
+    u32 name_off;
+    u16 child_idx;
+    u8 len;
+    u8 dtype;
+};
+
+#define NM_SNAP_KIND(e) ((e)->child_idx >> 14)
+#define NM_SNAP_IDX(e) ((e)->child_idx & 0x3FFF)
+#define NM_SNAP_KIND_BOTH 1
+#define NM_SNAP_KIND_VIRTUAL 2
+#define NM_SNAP_KIND_DOT 3
+#define NM_SNAP_NO_CHILD 0x3FFF
+
+struct nm_dir_snap {
+    struct rcu_head rcu;
+    atomic_t refs;
+    u32 bytes;
+    u32 count;
+    u32 nchild;
+    unsigned long ver;
+    bool full;
+    u32 cap;
+    struct nm_snap_ent entries[];
+};
+
 struct nm_node {
     struct nm_rule_array __rcu *rules;
     struct nm_child_array __rcu *children;
+    struct nm_dir_snap __rcu *snap;
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
