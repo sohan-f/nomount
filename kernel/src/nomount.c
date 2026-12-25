@@ -1036,6 +1036,16 @@ static void nm_hijacked_evict_inode(struct inode *inode)
     }
 }
 
+static void nm_hijacked_destroy_inode(struct inode *inode)
+{
+    struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&inode->i_sb->s_op));
+
+    if (nm_inode_is_virtual(inode))
+        return;
+    if (nm_sop && nm_sop->orig_sop && nm_sop->orig_sop->destroy_inode)
+        nm_sop->orig_sop->destroy_inode(inode);
+}
+
 static void nm_hijacked_put_super(struct super_block *sb)
 {
     const struct super_operations *orig_sop;
@@ -1647,6 +1657,9 @@ static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
         if (!kernfs) {
             nm_sop->fake_sop = *sb->s_op;
             nm_sop->fake_sop.put_super = nm_hijacked_put_super;
+            if (sb->s_op->destroy_inode &&
+                (sb->s_magic == TMPFS_MAGIC || sb->s_magic == RAMFS_MAGIC))
+                nm_sop->fake_sop.destroy_inode = nm_hijacked_destroy_inode;
             if (with_xattr) {
                 nm_sop->fake_sop.drop_inode = nm_hijacked_drop_inode;
                 nm_sop->fake_sop.evict_inode = nm_hijacked_evict_inode;
@@ -1663,6 +1676,9 @@ static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
     } else {
         WRITE_ONCE(nm_sop->fake_sop.drop_inode, nm_hijacked_drop_inode);
         WRITE_ONCE(nm_sop->fake_sop.evict_inode, nm_hijacked_evict_inode);
+        if (sb->s_op->destroy_inode &&
+            (sb->s_magic == TMPFS_MAGIC || sb->s_magic == RAMFS_MAGIC))
+            WRITE_ONCE(nm_sop->fake_sop.destroy_inode, nm_hijacked_destroy_inode);
         nm_install_export_hook(nm_sop);
     }
 
