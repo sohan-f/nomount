@@ -398,8 +398,12 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     }
 
     struct nm_node *node = bound ? bound->node : NULL;
-    if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
-        node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_find_child(parent_node, name->name, name->len) : NULL;
+    if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules)) {
+        struct nm_child_array *arr = parent_node ? rcu_dereference(parent_node->children) : NULL;
+
+        node = (arr && nm_child_bloom_maybe(arr, name->name, name->len)) ?
+               nm_find_child(parent_node, name->name, name->len) : NULL;
+    }
     if (node) {
         struct nm_rule_array *arr = rcu_dereference(node->rules);
         if (likely(!nm_uid_check_live()) && arr && !arr->uid_count) rule = arr->rules;
@@ -633,7 +637,9 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
             }
         } else {
             rcu_guard();
-            struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
+            struct nm_child_array *parr = proxy->dir_node ? rcu_dereference(proxy->dir_node->children) : NULL;
+            struct nm_node *node = (parr && nm_child_bloom_maybe(parr, name, namelen)) ?
+                                   nm_find_child(proxy->dir_node, name, namelen) : NULL;
             struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
             if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(node, rule)))) {
                 proxy->ctx.pos = offset;
@@ -827,7 +833,9 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         orig_iop = nm_iop->orig_iop;
         sb_pseudo = nm_iop->sb_pseudo;
         struct nm_node *dir_node = rcu_dereference(nm_iop->node);
-        struct nm_node *node = nm_find_child(dir_node, dentry->d_name.name, dentry->d_name.len);
+        struct nm_child_array *arr = dir_node ? rcu_dereference(dir_node->children) : NULL;
+        struct nm_node *node = (arr && nm_child_bloom_maybe(arr, dentry->d_name.name, dentry->d_name.len)) ?
+                               nm_find_child(dir_node, dentry->d_name.name, dentry->d_name.len) : NULL;
         has_node = node != NULL;
         if (has_node) {
             uid_t fsuid = current_fsuid().val;
@@ -1429,7 +1437,13 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
         goto negative_dentry;
 
     rcu_read_lock();
-    node = nm_find_child(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
+    {
+        struct nm_node *pn = READ_ONCE(info->node);
+        struct nm_child_array *arr = pn ? rcu_dereference(pn->children) : NULL;
+
+        node = (arr && nm_child_bloom_maybe(arr, dentry->d_name.name, dentry->d_name.len)) ?
+               nm_find_child(pn, dentry->d_name.name, dentry->d_name.len) : NULL;
+    }
     if (node) {
         uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
         have_uid = true;
@@ -2001,6 +2015,18 @@ static void nm_put_pinned_path_locked(struct nm_node *node)
 static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_array *children)
 {
     struct nm_child_array *old = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
+
+    if (children) {
+        struct nm_child *ents = nm_entries(children);
+        int i;
+
+        children->bloom[0] = 0;
+        children->bloom[1] = 0;
+        for (i = 0; i < children->count; i++) {
+            children->bloom[0] |= 1ull << (ents[i].hash & 63);
+            children->bloom[1] |= 1ull << ((ents[i].hash >> 6) & 63);
+        }
+    }
     rcu_assign_pointer(node->children, children);
     if (!children) {
         WRITE_ONCE(node->readdir_count, 0);
