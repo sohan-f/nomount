@@ -50,6 +50,11 @@
 #define NM_NODE_DIR_DELTA (1 << 6)
 #define NM_NODE_NO_LEX_SNAP (1 << 7)
 
+#define NM_STOCKF_COMPRESSED (1 << 0)
+#define NM_STOCKF_TIME       (1 << 1)
+#define NM_STOCKF_UG         (1 << 2)
+#define NM_STOCKF_BLOCKS     (1 << 3)
+
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
 #define nm_info(fmt, ...) printk(KERN_INFO "NoMount: " fmt, ##__VA_ARGS__)
@@ -117,6 +122,7 @@ struct nm_child_array {
     struct rcu_head rcu;
     int count;
     u16 bucket_slots;
+    u32 gen;
     u32 starts[] __aligned(4);
 };
 
@@ -141,7 +147,6 @@ struct nm_node;
 
 struct nm_snap_ent {
     u64 ino;
-    u32 off;
     u32 name_off;
     u16 child_idx;
     u8 len;
@@ -155,15 +160,25 @@ struct nm_snap_ent {
 #define NM_SNAP_KIND_DOT 3
 #define NM_SNAP_NO_CHILD 0x3FFF
 
+#define NM_SNAP_CACHE_N 4
+struct nm_snap_cache {
+    u32 w;
+    u32 final_flags;
+    u32 uid;
+    s32 delta;
+};
+
 struct nm_dir_snap {
     struct rcu_head rcu;
     atomic_t refs;
     u32 bytes;
     u32 count;
     u32 nchild;
-    unsigned long ver;
+    u32 child_gen;
     u32 cap;
-    u32 final_size;
+    u32 bsz;
+    spinlock_t cache_lock;
+    struct nm_snap_cache cache[NM_SNAP_CACHE_N];
     struct nm_snap_ent entries[];
 };
 
@@ -184,6 +199,10 @@ struct nm_node {
     u8 stock_dtype;
     int needs_proxy_count;
     atomic_t refs;
+    u64 stock_time;
+    u64 stock_ug;
+    u32 stock_blocks;
+    u8 stock_flags;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
 };
@@ -395,6 +414,24 @@ struct nm_del_hdr {
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
+
+static inline s64 nm_inode_mtime_sec(const struct inode *i)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+    return i->i_mtime_sec;
+#else
+    return i->i_mtime.tv_sec;
+#endif
+}
+
+static inline s32 nm_inode_mtime_nsec(const struct inode *i)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+    return i->i_mtime_nsec;
+#else
+    return (s32)i->i_mtime.tv_nsec;
+#endif
+}
 
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
