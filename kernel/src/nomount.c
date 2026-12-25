@@ -182,10 +182,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
         set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
-        if (!nm_is_immutable_fs(inode->i_sb))
-            nm_sync_inode_times(inode, r_inode);
+        nm_sync_inode_times(inode, r_inode);
         inode->i_mapping = r_inode->i_mapping;
-        inode->i_generation = r_inode->i_generation;
+        inode->i_generation = nm_is_erofs_sb(inode->i_sb) ? 0 : r_inode->i_generation;
         inode->i_op = (!S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
         inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : ((r_inode->i_fop && r_inode->i_fop->mmap_prepare) ? &nm_file_fops_mmap_prepare : &nm_file_fops);
@@ -1176,6 +1175,24 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
     struct inode *inode = file_inode(filp);
     struct nm_inode_info *info = inode->i_private;
     struct file *real_file = filp->private_data;
+
+    if (nm_inode_is_virtual(inode) && nm_is_erofs_sb(inode->i_sb) &&
+        ((!compat && cmd == FS_IOC_GETFLAGS)
+#ifdef CONFIG_COMPAT
+         || (compat && (cmd == FS_IOC32_GETFLAGS || cmd == FS_IOC_GETFLAGS))
+#endif
+        )) {
+        unsigned int eflags = FS_IMMUTABLE_FL;
+#ifdef FS_VERITY_FL
+        if (IS_VERITY(inode)) eflags |= FS_VERITY_FL;
+#endif
+        if (!compat && cmd == FS_IOC_GETFLAGS)
+            return put_user(eflags, (int __user *)arg);
+#ifdef CONFIG_COMPAT
+        if (compat && cmd == FS_IOC32_GETFLAGS)
+            return put_user(eflags, (compat_uint_t __user *)arg);
+#endif
+    }
     if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);
 
     switch (cmd) {
@@ -1342,6 +1359,13 @@ fill:
     if (inmutable) {
         stat->attributes |= STATX_ATTR_IMMUTABLE;
         stat->attributes_mask |= (STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+        stat->result_mask &= ~STATX_BTIME;
+        stat->btime = (struct timespec64){ };
+        stat->atime.tv_nsec = stat->mtime.tv_nsec = stat->ctime.tv_nsec = 0;
+        stat->atime.tv_sec = stat->mtime.tv_sec;
+        stat->ctime.tv_sec = stat->mtime.tv_sec;
+#endif
     }
     return 0;
 }
