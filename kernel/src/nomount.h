@@ -47,6 +47,7 @@
 #define NM_NODE_STOCK_EXISTS (1 << 3)
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
+#define NM_NODE_DIR_DELTA (1 << 6)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)

@@ -181,7 +181,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_gid = r_inode->i_gid;
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
-        set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
+        set_nlink(inode, S_ISDIR(r_inode->i_mode) ? (r_inode->i_nlink ? r_inode->i_nlink : 2) : 1);
         nm_sync_inode_times(inode, r_inode);
         inode->i_mapping = r_inode->i_mapping;
         inode->i_generation = r_inode->i_generation;
@@ -567,6 +567,12 @@ static struct nm_dir_cursor *nm_dir_cursor_new(struct file *file, s32 index, boo
     return cur;
 }
 
+static inline void nm_dir_cursor_drop(struct file *file, struct nm_dir_cursor *cur)
+{
+    file->private_data = cur->orig_priv;
+    kfree(cur);
+}
+
 static loff_t nm_dir_cursor_llseek(struct file *file, loff_t offset, int whence, loff_t (*orig_llseek)(struct file *, loff_t, int))
 {
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
@@ -582,8 +588,7 @@ static loff_t nm_dir_cursor_llseek(struct file *file, loff_t offset, int whence,
                 return offset;
             }
         }
-        file->private_data = cur->orig_priv;
-        kfree(cur);
+        nm_dir_cursor_drop(file, cur);
     }
     return orig_llseek(file, offset, whence);
 }
@@ -609,6 +614,56 @@ static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
     if (rule->flags & NM_FLAG_WHITEOUT)
         return !(node->flags & NM_NODE_STOCK_ABSENT);
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->flags || !i || !S_ISREG(i->i_mode);
+}
+
+static int nm_dir_delta(struct nm_node *dir, uid_t uid, bool native_view, bool opaque)
+{
+    struct nm_child_array *a;
+    int delta = 0;
+    u32 i;
+
+    a = rcu_dereference(dir->children);
+    if (!a) return 0;
+    for (i = 0; i < (u32)a->count; i++) {
+        struct nm_node *c = nm_entries(a)[i].node;
+        struct nm_rule *r = nm_select_rule(c, uid);
+        bool stock_dir, vdir;
+
+        if (!r) continue;
+        stock_dir = (c->flags & NM_NODE_STOCK_EXISTS) && c->stock_dtype == DT_DIR;
+        vdir = !(r->flags & NM_FLAG_WHITEOUT) && r->d_type == DT_DIR &&
+               (!native_view || nm_rule_needs_readdir(c, r));
+        if (opaque) {
+            if (vdir) delta++;
+        } else {
+            delta += (int)vdir - (int)stock_dir;
+        }
+    }
+    return delta;
+}
+
+static void nm_apply_dir_nlink(struct kstat *stat, struct nm_node *node, uid_t fsuid, bool native_view)
+{
+    bool opaque = false;
+    int base;
+
+    rcu_read_lock();
+    if (nm_is_uid_blocked_rcu(fsuid)) {
+        rcu_read_unlock();
+        return;
+    }
+    {
+        struct nm_rule *self = nm_select_rule(node, fsuid);
+
+        opaque = self && (self->flags & NM_FLAG_OPAQUE);
+    }
+    base = opaque ? 2 : (int)stat->nlink;
+    {
+        int n = base + nm_dir_delta(node, fsuid, native_view, opaque);
+
+        stat->nlink = n < 2 ? 2 : (u32)n;
+    }
+    rcu_read_unlock();
 }
 
 static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, int namelen, loff_t offset, u64 ino, unsigned int d_type)
@@ -864,8 +919,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     bool opaque = false;
 
     if (cur && cur->index < 0) {
-        file->private_data = cur->orig_priv;
-        kfree(cur);
+        nm_dir_cursor_drop(file, cur);
         cur = NULL;
     }
 
@@ -881,10 +935,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
 
     if (unlikely(!orig_fop || !dir_node)) {
         if (!orig_fop) return -ENOTDIR;
-        if (cur) {
-            file->private_data = cur->orig_priv;
-            kfree(cur);
-        }
+        if (cur) nm_dir_cursor_drop(file, cur);
         return nm_call_iterate(file, ctx, orig_fop);
     }
 
@@ -911,7 +962,7 @@ static int nm_hijacked_dir_release(struct inode *inode, struct file *file)
     struct nm_dir_ops *nm_fop = nm_get_nm_fop(file->f_op);
     const struct file_operations *orig_fop = nm_fop ? nm_fop->orig_fop : NULL;
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
-    if (cur) { file->private_data = cur->orig_priv; kfree(cur); }
+    if (cur) nm_dir_cursor_drop(file, cur);
     return (orig_fop && orig_fop->release) ? orig_fop->release(inode, file) : 0;
 }
 
@@ -1098,10 +1149,8 @@ static int nm_release(struct inode *inode, struct file *file)
 {
     struct nm_dir_cursor *cur;
 
-    if (S_ISDIR(inode->i_mode) && (cur = nm_dir_cursor_of(file))) {
-        file->private_data = cur->orig_priv;
-        kfree(cur);
-    }
+    if (S_ISDIR(inode->i_mode) && (cur = nm_dir_cursor_of(file)))
+        nm_dir_cursor_drop(file, cur);
     if (likely(!file->private_data))
         return 0;
     return nm_release_real_file(file);
@@ -1203,12 +1252,11 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
 #ifdef FS_VERITY_FL
         if (IS_VERITY(inode)) eflags |= FS_VERITY_FL;
 #endif
-        if (!compat && cmd == FS_IOC_GETFLAGS)
-            return put_user(eflags, (int __user *)arg);
 #ifdef CONFIG_COMPAT
-        if (compat && cmd == FS_IOC32_GETFLAGS)
+        if (compat)
             return put_user(eflags, (compat_uint_t __user *)arg);
 #endif
+        return put_user(eflags, (int __user *)arg);
     }
     if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);
 
@@ -1369,6 +1417,9 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         }
     }
 
+    if (likely(res == 0) && S_ISDIR(v_inode->i_mode) && info->node &&
+        (READ_ONCE(info->node->flags) & NM_NODE_DIR_DELTA))
+        nm_apply_dir_nlink(stat, info->node, current_fsuid().val, false);
     if (likely(res == 0) && info->erofs)
         nm_erofs_stat_fixup(stat);
     return res;
@@ -1428,8 +1479,7 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 
     if (unlikely(!info)) return -ENODEV;
     if (cur && cur->index < 0) {
-        file->private_data = cur->orig_priv;
-        kfree(cur);
+        nm_dir_cursor_drop(file, cur);
         cur = NULL;
         real_file = file->private_data;
     }
@@ -1730,6 +1780,48 @@ static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
     return 0;
 }
 
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+static int nm_hijacked_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
+#else
+static int nm_hijacked_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32 request_mask, unsigned int query_flags)
+#endif
+{
+#ifdef NM_HAS_GETATTR_REQUEST_MASK
+    struct dentry *dentry = path->dentry;
+#endif
+    struct inode *inode = d_backing_inode(dentry);
+    struct nm_dir_ops *ops;
+    struct nm_node *node;
+    int res;
+
+    bool flagged = false;
+
+    rcu_read_lock();
+    ops = nm_get_nm_iop(rcu_dereference(inode->i_op));
+    node = ops ? rcu_dereference(ops->node) : NULL;
+    if (node && (READ_ONCE(node->flags) & NM_NODE_DIR_DELTA))
+        flagged = atomic_inc_not_zero(&node->refs);
+    rcu_read_unlock();
+    if (!ops || !ops->orig_iop || !ops->orig_iop->getattr) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        generic_fillattr(IDMAP_CALL request_mask, inode, stat);
+#else
+        generic_fillattr(IDMAP_CALL inode, stat);
+#endif
+        res = 0;
+    } else {
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+        res = ops->orig_iop->getattr(mnt, dentry, stat);
+#else
+        res = ops->orig_iop->getattr(IDMAP_PATH(*path) path, stat, request_mask, query_flags);
+#endif
+    }
+    if (likely(res == 0) && flagged && S_ISDIR(inode->i_mode))
+        nm_apply_dir_nlink(stat, node, current_fsuid().val, true);
+    if (flagged) nm_node_put(node);
+    return res;
+}
+
 static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
 {
     const struct inode_operations *iop = smp_load_acquire(&inode->i_op);
@@ -1774,6 +1866,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
         ops->fake_iop.rename = nm_hijacked_rename;
         ops->fake_iop.rmdir  = nm_hijacked_rmdir;
         if (iop->link) ops->fake_iop.link = nm_hijacked_link;
+        ops->fake_iop.getattr = nm_hijacked_getattr;
     }
     if (fop) {
         ops->fake_fop = *fop;
@@ -2018,6 +2111,125 @@ static void nm_put_pinned_path_locked(struct nm_node *node)
     }
 }
 
+static bool nm_child_dir_affects(struct nm_node *n, struct nm_rule_array *r)
+{
+    bool stock_dir;
+    int i;
+
+    if (!r) return false;
+    stock_dir = (n->flags & NM_NODE_STOCK_EXISTS) && n->stock_dtype == DT_DIR;
+    for (i = 0; i < r->count; i++) {
+        struct nm_rule *x = &r->rules[i];
+
+        if (x->flags & NM_FLAG_WHITEOUT) {
+            if (stock_dir) return true;
+            continue;
+        }
+        if (x->d_type == DT_DIR || stock_dir) return true;
+    }
+    return false;
+}
+
+static void nm_snapshot_stock_locked(struct nm_node *node)
+{
+    struct nm_node *parent = node->parent;
+    struct nm_dir_ops *ops;
+    struct inode *pi, *si;
+    struct qstr q;
+    struct dentry *d, *res;
+
+    if (!parent || !parent->pinned_path.dentry) return;
+    if (node->flags & (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT)) return;
+    pi = d_backing_inode(parent->pinned_path.dentry);
+    if (!pi || nm_inode_is_virtual(pi)) return;
+    ops = nm_get_dir_ops(pi);
+    if (!ops || !ops->orig_iop || !ops->orig_iop->lookup) return;
+    q.name = nm_node_name(node);
+    q.len = node->name_len;
+    q.hash = full_name_hash(parent->pinned_path.dentry, q.name, q.len);
+    res = NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
+    if (!inode_trylock(pi)) return;
+    {
+        DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
+
+        d = d_alloc_parallel(parent->pinned_path.dentry, &q, &wq);
+        if (!IS_ERR(d) && d_in_lookup(d)) {
+            res = ops->orig_iop->lookup(pi, d, 0);
+            d_lookup_done(d);
+            if (res) {
+                dput(d);
+                d = res;
+            }
+        }
+        inode_unlock(pi);
+    }
+#else
+    if (!mutex_trylock(&pi->i_mutex)) return;
+    d = d_alloc(parent->pinned_path.dentry, &q);
+    if (!IS_ERR(d) && d) {
+        res = ops->orig_iop->lookup(pi, d, 0);
+        if (res && !IS_ERR(res)) {
+            dput(d);
+            d = res;
+        }
+    }
+    mutex_unlock(&pi->i_mutex);
+#endif
+    if (!d) return;
+    if (IS_ERR(d)) {
+        if (PTR_ERR(d) == -ENOENT)
+            node->flags |= NM_NODE_STOCK_ABSENT;
+        return;
+    }
+    if (IS_ERR(res)) {
+        if (PTR_ERR(res) == -ENOENT)
+            node->flags |= NM_NODE_STOCK_ABSENT;
+        dput(d);
+        return;
+    }
+    si = d_inode(d);
+    if (si && !nm_inode_is_virtual(si)) {
+        node->stock_dtype = nm_mode_to_dtype(si->i_mode);
+        node->stock_ino = si->i_ino;
+        node->flags |= NM_NODE_STOCK_EXISTS;
+    } else if (!si) {
+        node->flags |= NM_NODE_STOCK_ABSENT;
+    }
+    dput(d);
+}
+
+static void nm_node_dir_delta_recompute(struct nm_node *node)
+{
+    struct nm_rule_array *rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
+    struct nm_child_array *children = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
+    bool delta = false;
+    int i;
+
+    if (rules) {
+        for (i = 0; i < rules->count; i++) {
+            if (rules->rules[i].flags & NM_FLAG_OPAQUE) delta = true;
+        }
+    }
+    if (!delta && children) {
+        struct nm_child *entries = nm_entries(children);
+        u32 j;
+
+        for (j = 0; j < (u32)children->count; j++) {
+            struct nm_node *c = entries[j].node;
+
+            if (nm_child_dir_affects(c, rcu_dereference_protected(c->rules, lockdep_is_held(&nm_mutex)))) {
+                delta = true;
+                break;
+            }
+        }
+    }
+    if (delta)
+        node->flags |= NM_NODE_DIR_DELTA;
+    else
+        node->flags &= ~NM_NODE_DIR_DELTA;
+}
+
 static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_array *children)
 {
     struct nm_child_array *old = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
@@ -2027,6 +2239,7 @@ static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_a
         WRITE_ONCE(node->needs_proxy_count, 0);
         nm_put_pinned_path_locked(node);
     }
+    nm_node_dir_delta_recompute(node);
     if (old) kfree_rcu(old, rcu);
 }
 
@@ -2130,20 +2343,24 @@ static void nm_resolve_anchor_locked(struct nm_node *node)
 
 static struct nm_rule_array nm_virtual_parent_rules = {
     .count = 1,
-    .rules = { { .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR } },
+    .rules = { { .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR, .d_type = DT_DIR } },
 };
 
 static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *array, struct nm_rule_array *old)
 {
     struct nm_node *parent = node->parent;
-    bool before = nm_rules_need_readdir(node, old);
-    bool after = nm_rules_need_readdir(node, array);
-    bool proxy_before = nm_node_needs_proxy(node, old);
-    bool proxy_after;
+    struct inode *pi = parent && parent->pinned_path.dentry ? d_backing_inode(parent->pinned_path.dentry) : NULL;
+    bool supported = pi && nm_is_native_fs_supported(pi->i_sb);
+    bool before, after, proxy_before, proxy_after;
+
+    before = nm_rules_need_readdir(node, old);
+    after = nm_rules_need_readdir(node, array);
+    proxy_before = nm_node_needs_proxy(node, old);
 
     if (!array)
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
 
+    if (array) nm_snapshot_stock_locked(node);
     if ((node->flags & NM_NODE_STOCK_EXISTS) && array) {
         bool same = true;
         for (int i = 0; i < array->count; i++) {
@@ -2153,7 +2370,7 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
             want = (r->flags & NM_FLAG_VIRTUAL_DIR) ? DT_DIR : r->d_type;
             if (want != node->stock_dtype) { same = false; break; }
         }
-        if (same) node->flags |= NM_NODE_STOCK_SAME_TYPE;
+        if (same && supported) node->flags |= NM_NODE_STOCK_SAME_TYPE;
         else node->flags &= ~NM_NODE_STOCK_SAME_TYPE;
     }
     if (node->flags & NM_NODE_NATIVE_FILE) {
@@ -2169,6 +2386,8 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     if (parent && !before && after) WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
     if (parent && !proxy_before && proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count + 1);
     rcu_assign_pointer(node->rules, array);
+    nm_node_dir_delta_recompute(node);
+    if (parent) nm_node_dir_delta_recompute(parent);
     if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (parent && proxy_before && !proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count - 1);
     if (old && old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
@@ -2186,6 +2405,7 @@ static void nm_retire_node_locked(struct nm_node *node)
     struct nm_rule_array *array = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     nm_put_pinned_path_locked(node);
     RCU_INIT_POINTER(node->rules, NULL);
+    node->flags &= ~NM_NODE_DIR_DELTA;
     node->next = nm_retired_nodes;
     nm_retired_nodes = node;
     if (array && array != &nm_virtual_parent_rules) nm_retire_array_locked(array);
@@ -2342,6 +2562,7 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
 
     memset(out, 0, sizeof(*out));
     out->flags = flags;
+    if (flags & NM_FLAG_VIRTUAL_DIR) out->d_type = DT_DIR;
     out->target_uid = uid;
     out->uid_end = uid_end;
     out->deny_start = deny_start;
@@ -2379,31 +2600,41 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
 {
     struct nm_rule_array *rules;
     bool record, nativable;
+    bool supported = nm_is_native_fs_supported(parent->dentry->d_sb);
 
     if (READ_ONCE(node->parent) != parent_node)
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
 
-    if (!nm_is_native_fs_supported(parent->dentry->d_sb)) return;
-
     rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     {
         struct inode *pi = d_backing_inode(parent->dentry);
+
         record = pi && !IS_ENCRYPTED(pi);
     }
-    nativable = rules && !rules->rules[0].flags && rules->rules[0].r_path.dentry &&
-                !rcu_access_pointer(parent_node->rules);
-    if (nativable) {
-        struct inode *bi = d_backing_inode(rules->rules[0].r_path.dentry);
-        nativable = bi && S_ISREG(bi->i_mode);
-    }
-    if (!record && !nativable) return;
-    if (record && rules) {
-        bool emitting = false, has_whiteout = false;
-        for (int i = 0; i < rules->count; i++) {
-            if (rules->rules[i].flags & NM_FLAG_WHITEOUT) has_whiteout = true;
-            else emitting = true;
+    {
+        bool emitting = false, has_whiteout = false, has_dir_rule = false;
+        int i;
+
+        if (rules) {
+            for (i = 0; i < rules->count; i++) {
+                if (rules->rules[i].flags & NM_FLAG_WHITEOUT) has_whiteout = true;
+                else emitting = true;
+                if (rules->rules[i].d_type == DT_DIR) has_dir_rule = true;
+            }
         }
-        if (!emitting && !has_whiteout) return;
+        nativable = rules && !rules->rules[0].flags && rules->rules[0].r_path.dentry &&
+                    !rcu_access_pointer(parent_node->rules);
+        if (nativable) {
+            struct inode *bi = d_backing_inode(rules->rules[0].r_path.dentry);
+
+            nativable = bi && S_ISREG(bi->i_mode);
+        }
+        if (!supported) {
+            if (!has_whiteout && !has_dir_rule) return;
+            nativable = false;
+        }
+        if (!record && !nativable) return;
+        if (record && rules && !emitting && !has_whiteout) return;
     }
 
     struct path path;
@@ -2421,7 +2652,7 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
             bool same = true;
             node->stock_dtype = stock;
             node->stock_ino = inode->i_ino;
-            if (inode->i_nlink == 1) node->v_ino = inode->i_ino;
+            if (inode->i_nlink == 1 && supported) node->v_ino = inode->i_ino;
             node->flags |= NM_NODE_STOCK_EXISTS;
             for (int i = 0; rules && i < rules->count; i++) {
                 struct nm_rule *r = &rules->rules[i];
@@ -2430,7 +2661,8 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
                 want = (r->flags & NM_FLAG_VIRTUAL_DIR) ? DT_DIR : r->d_type;
                 if (want != stock) { same = false; break; }
             }
-            if (same) node->flags |= NM_NODE_STOCK_SAME_TYPE;
+            if (same && supported) node->flags |= NM_NODE_STOCK_SAME_TYPE;
+            else node->flags &= ~NM_NODE_STOCK_SAME_TYPE;
         }
         if (nativable && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
             node->v_ino = inode->i_ino;
@@ -2694,6 +2926,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
             }
             return err;
         }
+        nm_node_dir_delta_recompute(node);
         if (fresh) hash_add(nm_nodes_ht, &node->ht_node, node->path_hash);
     } else {
         nm_publish_rules_locked(node, array, old);
@@ -2748,6 +2981,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
             .target_uid = uid, .uid_end = uid_end,
             .deny_start = deny_start, .deny_end = deny_end,
             .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR,
+            .d_type = DT_DIR,
         };
     for (int i = pos + 1, j = pos + stub_virtual; i < old->count; i++, j++) nm_copy_rule(&array->rules[j], &old->rules[i]);
     array->uid_count = new_count - (!array->rules[0].target_uid && !array->rules[0].uid_end);
