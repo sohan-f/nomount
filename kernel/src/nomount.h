@@ -141,6 +141,7 @@ struct nm_node;
 
 struct nm_snap_ent {
     u64 ino;
+    u32 off;
     u32 name_off;
     u16 child_idx;
     u8 len;
@@ -161,8 +162,8 @@ struct nm_dir_snap {
     u32 count;
     u32 nchild;
     unsigned long ver;
-    bool full;
     u32 cap;
+    u32 final_size;
     struct nm_snap_ent entries[];
 };
 
