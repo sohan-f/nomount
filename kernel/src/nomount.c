@@ -1171,18 +1171,34 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
     return ret;
 }
 
+static unsigned int nm_getflags_value(struct nm_inode_info *info)
+{
+    struct inode *r_inode = info ? info->r_inode : NULL;
+    unsigned int flags = 0;
+
+    if (r_inode) {
+        if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
+        if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
+        if (IS_IMMUTABLE(r_inode)) flags |= FS_IMMUTABLE_FL;
+        if (IS_NOATIME(r_inode)) flags |= FS_NOATIME_FL;
+        #ifdef FS_VERITY_FL
+        if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
+        #endif
+    }
+    return flags;
+}
+
 static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, bool compat)
 {
     struct inode *inode = file_inode(filp);
     struct nm_inode_info *info = inode->i_private;
     struct file *real_file = filp->private_data;
 
-    if (nm_inode_is_virtual(inode) && info && info->erofs &&
-        ((!compat && cmd == FS_IOC_GETFLAGS)
+    if (((!compat && cmd == FS_IOC_GETFLAGS)
 #ifdef CONFIG_COMPAT
          || (compat && (cmd == FS_IOC32_GETFLAGS || cmd == FS_IOC_GETFLAGS))
 #endif
-        )) {
+        ) && nm_inode_is_virtual(inode) && info && info->erofs) {
         unsigned int eflags = FS_IMMUTABLE_FL;
 #ifdef FS_VERITY_FL
         if (IS_VERITY(inode)) eflags |= FS_VERITY_FL;
@@ -1209,39 +1225,15 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
         return copy_to_user((void __user *)arg, &res, sizeof(res)) ? -EFAULT : 0;
     }
 
-    case FS_IOC_GETFLAGS: {
-        struct inode *r_inode = info ? info->r_inode : NULL;
-        unsigned int flags = 0;
-        if (r_inode) {
-            if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
-            if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
-            if (IS_IMMUTABLE(r_inode)) flags |= FS_IMMUTABLE_FL;
-            if (IS_NOATIME(r_inode)) flags |= FS_NOATIME_FL;
-            #ifdef FS_VERITY_FL
-            if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
-            #endif
-        }
-        return put_user(flags, (int __user *)arg);
-    }
+    case FS_IOC_GETFLAGS:
+        return put_user(nm_getflags_value(info), (int __user *)arg);
 
     case FS_IOC_GETVERSION:
         return put_user(inode->i_generation, (int __user *)arg);
 
 #ifdef CONFIG_COMPAT
-    case FS_IOC32_GETFLAGS: {
-        struct inode *r_inode = info ? info->r_inode : NULL;
-        unsigned int flags = 0;
-        if (r_inode) {
-            if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
-            if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
-            if (IS_IMMUTABLE(r_inode)) flags |= FS_IMMUTABLE_FL;
-            if (IS_NOATIME(r_inode)) flags |= FS_NOATIME_FL;
-            #ifdef FS_VERITY_FL
-            if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
-            #endif
-        }
-        return put_user(flags, (compat_uint_t __user *)arg);
-    }
+    case FS_IOC32_GETFLAGS:
+        return put_user(nm_getflags_value(info), (compat_uint_t __user *)arg);
 
     case FS_IOC32_GETVERSION:
         return put_user(inode->i_generation, (compat_uint_t __user *)arg);
