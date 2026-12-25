@@ -180,6 +180,10 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_blocks = r_inode->i_blocks;
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
+        if (info->node && (smp_load_acquire(&info->node->stock_flags) & NM_STOCKF_UG)) {
+            inode->i_uid = make_kuid(&init_user_ns, (uid_t)(info->node->stock_ug >> 32));
+            inode->i_gid = make_kgid(&init_user_ns, (gid_t)info->node->stock_ug);
+        }
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
         set_nlink(inode, S_ISDIR(r_inode->i_mode) ? (r_inode->i_nlink ? r_inode->i_nlink : 2) : 1);
@@ -539,13 +543,48 @@ struct nm_proxy_target {
 };
 
 #define NM_CURSOR_MAGIC 0x4E4D4343U /* "NMCC" */
+#define NM_CUR_DEDUPE   (1 << 0)
+#define NM_CUR_VIEW     (1 << 1)
+#define NM_CUR_OPAQUE   (1 << 2)
 struct nm_dir_cursor {
     u32 magic;
     s32 index;
     void *orig_priv;
     struct nm_dir_snap *snap;
-    bool dedupe;
+    u32 blk_base;
+    u16 inblk;
+    u16 names;
+    u8 flags;
 };
+
+struct nm_snap_layout {
+    u32 blk_base;
+    u16 inblk;
+    u16 names;
+};
+
+static inline u32 nm_snap_pack_peek(const struct nm_snap_layout *l, u32 bsz, u32 len)
+{
+    if (l->inblk && (u32)l->inblk * 12 + l->names + 12 + len > bsz)
+        return l->blk_base + bsz;
+    return l->blk_base + (u32)l->inblk * 12;
+}
+
+static inline void nm_snap_pack_commit(struct nm_snap_layout *l, u32 bsz, u32 len)
+{
+    if (l->inblk && (u32)l->inblk * 12 + l->names + 12 + len > bsz) {
+        l->blk_base += bsz;
+        l->inblk = 0;
+        l->names = 0;
+    }
+    l->inblk++;
+    l->names += (u16)len;
+}
+
+static inline u32 nm_snap_layout_final(const struct nm_snap_layout *l)
+{
+    return l->blk_base + (u32)l->inblk * 12 + l->names;
+}
 
 static void nm_snap_put(struct nm_dir_snap *snap);
 
@@ -560,12 +599,13 @@ static struct nm_dir_cursor *nm_dir_cursor_new(struct file *file, s32 index, boo
 {
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
     if (cur || !(cur = kmalloc(sizeof(*cur), GFP_KERNEL))) return cur;
+    memset(cur, 0, sizeof(*cur));
     cur->magic = NM_CURSOR_MAGIC;
     cur->index = index;
     cur->orig_priv = file->private_data;
     if (snap) atomic_inc(&snap->refs);
     cur->snap = snap;
-    cur->dedupe = dedupe;
+    if (dedupe) cur->flags |= NM_CUR_DEDUPE;
     file->private_data = cur;
     return cur;
 }
@@ -577,26 +617,22 @@ static inline void nm_dir_cursor_drop(struct file *file, struct nm_dir_cursor *c
     kfree(cur);
 }
 
-static inline s32 nm_snap_seek_index(const struct nm_dir_snap *snap, loff_t offset)
-{
-    u32 i;
+static s32 nm_snap_layout_seek(struct nm_dir_snap *snap, loff_t cookie, uid_t fsuid,
+                               bool view, bool opaque, bool blocked, struct nm_dir_cursor *cur);
+static u32 nm_snap_walk_final(struct nm_dir_snap *snap, uid_t fsuid, bool view, bool opaque, bool blocked);
 
-    if (offset == 0) return -1;
-    if (offset < 0) return -2;
-    if ((u64)offset >= snap->final_size) return (s32)snap->count - 1;
-    for (i = 0; i < snap->count; i++) {
-        if (snap->entries[i].off == (u32)offset)
-            return (s32)i - 1;
-    }
-    return -2;
+static inline void nm_snap_cursor_store_layout(struct nm_dir_cursor *cur, const struct nm_snap_layout *l)
+{
+    cur->blk_base = l->blk_base;
+    cur->inblk = l->inblk;
+    cur->names = l->names;
 }
 
-static inline loff_t nm_snap_pos_at(const struct nm_dir_snap *snap, s32 idx)
+static inline void nm_snap_cursor_load_layout(const struct nm_dir_cursor *cur, struct nm_snap_layout *l)
 {
-    u32 slot = (u32)(idx + 1);
-
-    return slot < snap->count ? (loff_t)snap->entries[slot].off
-                               : (loff_t)snap->final_size;
+    l->blk_base = cur->blk_base;
+    l->inblk = cur->inblk;
+    l->names = cur->names;
 }
 
 static inline void nm_dir_cursor_set_pos(struct file *file, loff_t offset)
@@ -612,18 +648,40 @@ static loff_t nm_dir_cursor_llseek(struct file *file, loff_t offset, int whence,
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
     if (cur) {
         if (cur->snap) {
+            uid_t fsuid = current_fsuid().val;
+            bool view = !!(cur->flags & NM_CUR_VIEW);
+            bool opaque = !!(cur->flags & NM_CUR_OPAQUE);
+            bool blocked = nm_is_uid_blocked(fsuid);
+            loff_t target;
+
             if (whence == SEEK_CUR && !offset)
-                return nm_snap_pos_at(cur->snap, cur->index);
-            if (whence == SEEK_SET) {
-                s32 idx = offset == 0 ? -1 : nm_snap_seek_index(cur->snap, offset);
-                if (idx >= -1) {
-                    cur->index = idx;
-                    nm_dir_cursor_set_pos(file, offset);
-                    return offset;
+                return file->f_pos;
+            if (whence == SEEK_CUR) {
+                target = file->f_pos + offset;
+                if ((offset > 0 && target < file->f_pos) || (offset < 0 && target > file->f_pos))
+                    return -EINVAL;
+            } else if (whence == SEEK_SET) {
+                target = offset;
+            } else if (whence == SEEK_END) {
+                u32 fin = nm_snap_walk_final(cur->snap, fsuid, view, opaque, blocked);
+
+                if (offset > 0 && (u64)offset > (u64)LLONG_MAX - fin)
+                    return -EINVAL;
+                target = (loff_t)fin + offset;
+                if (target < 0) return -EINVAL;
+                if (offset > 0) {
+                    nm_snap_layout_seek(cur->snap, (loff_t)LLONG_MAX, fsuid, view, opaque, blocked, cur);
+                    nm_dir_cursor_set_pos(file, target);
+                    return target;
                 }
+            } else {
+                nm_dir_cursor_drop(file, cur);
+                return orig_llseek(file, offset, whence);
             }
-            nm_dir_cursor_drop(file, cur);
-            return orig_llseek(file, offset, whence);
+            if (target < 0) return -EINVAL;
+            nm_snap_layout_seek(cur->snap, target, fsuid, view, opaque, blocked, cur);
+            nm_dir_cursor_set_pos(file, target);
+            return target;
         }
         if (cur->index >= 0) {
             if (whence == SEEK_CUR && !offset) return (loff_t)cur->index + 1;
@@ -711,11 +769,31 @@ static void nm_apply_dir_nlink(struct kstat *stat, struct nm_node *node, uid_t f
     rcu_read_unlock();
 }
 
+static inline void nm_nlink_from_delta(struct kstat *stat, bool opaque, s32 delta)
+{
+    int base = opaque ? 2 : (int)stat->nlink;
+    int n = base + delta;
+
+    stat->nlink = n < 2 ? 2 : (u32)n;
+}
+
 #define NM_SNAP_MAX_ENTRIES 4096
 #define NM_SNAP_MAX_BYTES (256U * 1024U)
 #define NM_SNAP_GLOBAL_MAX (4U * 1024U * 1024U)
 
 static atomic_long_t nm_snap_bytes;
+static atomic_t nm_child_gen_ctr = ATOMIC_INIT(0);
+static u32 nm_view_epoch = 1;
+
+static inline void nm_view_epoch_bump(void)
+{
+    smp_store_release(&nm_view_epoch, READ_ONCE(nm_view_epoch) + 1);
+}
+
+static inline u32 nm_view_epoch_load(void)
+{
+    return smp_load_acquire(&nm_view_epoch);
+}
 
 static inline struct nm_node **nm_snap_kids(struct nm_dir_snap *snap);
 
@@ -749,16 +827,206 @@ static inline char *nm_snap_pool(struct nm_dir_snap *snap)
 static struct nm_dir_snap *nm_snap_acquire(struct nm_node *node)
 {
     struct nm_dir_snap *s;
+    struct nm_child_array *ch;
 
     rcu_read_lock();
     s = rcu_dereference(node->snap);
-    if (s && s->ver == (unsigned long)rcu_dereference(node->children) &&
+    ch = rcu_dereference(node->children);
+    if (s && ch && s->child_gen == READ_ONCE(ch->gen) &&
         atomic_inc_not_zero(&s->refs)) {
         rcu_read_unlock();
         return s;
     }
     rcu_read_unlock();
     return NULL;
+}
+
+struct nm_snap_vis {
+    bool emit;
+    bool virt;
+    const char *name;
+    u32 len;
+    u64 ino;
+    u8 dtype;
+    struct nm_node *child;
+};
+
+static void nm_snap_classify(struct nm_dir_snap *snap, u32 i, uid_t fsuid, bool native_view,
+                             bool opaque, bool uid_blocked, struct nm_snap_vis *v)
+{
+    struct nm_snap_ent *e = &snap->entries[i];
+    struct nm_node **kids = nm_snap_kids(snap);
+    struct nm_node *child = NM_SNAP_IDX(e) != NM_SNAP_NO_CHILD ? kids[NM_SNAP_IDX(e)] : NULL;
+    u32 kind = NM_SNAP_KIND(e);
+    bool emit_native = false, emit_virtual = false;
+
+    memset(v, 0, sizeof(*v));
+    v->child = child;
+    if (kind == NM_SNAP_KIND_DOT || !child) {
+        emit_native = true;
+    } else {
+        bool has_rule = false, whiteout = false, need = false;
+        u8 rc_dtype = DT_UNKNOWN;
+
+        rcu_guard();
+        {
+            struct nm_rule *rule = nm_select_rule(child, fsuid);
+
+            if (rule && !uid_blocked) {
+                whiteout = !!(rule->flags & NM_FLAG_WHITEOUT);
+                need = !native_view || nm_rule_needs_readdir(child, rule);
+                rc_dtype = rule->d_type;
+                has_rule = true;
+            }
+        }
+        if (uid_blocked || !has_rule) {
+            emit_native = kind != NM_SNAP_KIND_VIRTUAL;
+        } else if (whiteout) {
+            emit_native = false;
+        } else if (need) {
+            if (kind == NM_SNAP_KIND_BOTH &&
+                (child->flags & NM_NODE_STOCK_EXISTS) &&
+                child->v_ino == child->stock_ino) {
+                emit_native = true;
+                v->ino = child->stock_ino;
+                v->virt = false;
+            } else {
+                emit_virtual = true;
+                v->dtype = rc_dtype;
+                v->ino = child->v_ino;
+                v->virt = true;
+            }
+        } else {
+            emit_native = kind != NM_SNAP_KIND_VIRTUAL;
+        }
+    }
+    if (opaque && kind != NM_SNAP_KIND_DOT)
+        emit_native = false;
+    v->emit = emit_native || emit_virtual;
+    if (emit_virtual) {
+        v->name = nm_node_name(child);
+        v->len = child->name_len;
+    } else if (emit_native) {
+        v->name = nm_snap_pool(snap) + e->name_off;
+        v->len = e->len;
+        if (!v->ino) v->ino = e->ino;
+        if (!v->dtype) v->dtype = e->dtype;
+    }
+}
+
+static u32 nm_snap_walk_final(struct nm_dir_snap *snap, uid_t fsuid, bool view, bool opaque, bool blocked)
+{
+    struct nm_snap_layout l = { 0 };
+    struct nm_snap_vis v;
+    u32 i;
+
+    for (i = 0; i < snap->count; i++) {
+        nm_snap_classify(snap, i, fsuid, view, opaque, blocked, &v);
+        if (v.emit)
+            nm_snap_pack_commit(&l, snap->bsz, v.len);
+    }
+    return nm_snap_layout_final(&l);
+}
+
+static s32 nm_snap_layout_seek(struct nm_dir_snap *snap, loff_t cookie, uid_t fsuid,
+                               bool view, bool opaque, bool blocked, struct nm_dir_cursor *cur)
+{
+    struct nm_snap_layout l = { 0 };
+    struct nm_snap_vis v;
+    u32 i;
+
+    for (i = 0; i < snap->count; i++) {
+        nm_snap_classify(snap, i, fsuid, view, opaque, blocked, &v);
+        if (!v.emit)
+            continue;
+        if ((loff_t)nm_snap_pack_peek(&l, snap->bsz, v.len) >= cookie) {
+            cur->index = (s32)i - 1;
+            nm_snap_cursor_store_layout(cur, &l);
+            return cur->index;
+        }
+        nm_snap_pack_commit(&l, snap->bsz, v.len);
+    }
+    cur->index = snap->count ? (s32)snap->count - 1 : -1;
+    nm_snap_cursor_store_layout(cur, &l);
+    return cur->index;
+}
+
+static inline u32 nm_snap_w_pack(u32 epoch, bool view, bool opaque, bool blocked)
+{
+    return ((epoch & 0x1FFFFFFFu) << 3) | (view ? 1u : 0u) | (opaque ? 2u : 0u) |
+           (blocked ? 4u : 0u);
+}
+
+static bool nm_snap_cache_hit(struct nm_dir_snap *snap, u32 w, uid_t fsuid,
+                              u32 *fin_out, s32 *delta_out)
+{
+    bool hit = false;
+    int i;
+
+    spin_lock(&snap->cache_lock);
+    for (i = 0; i < NM_SNAP_CACHE_N; i++) {
+        struct nm_snap_cache *c = &snap->cache[i];
+
+        if (c->w == w && c->uid == fsuid) {
+            *fin_out = c->final_flags;
+            if (delta_out)
+                *delta_out = c->delta;
+            hit = true;
+            break;
+        }
+    }
+    spin_unlock(&snap->cache_lock);
+    return hit;
+}
+
+static void nm_snap_cache_store(struct nm_node *node, struct nm_dir_snap *snap, u32 epoch_snap,
+                                u32 w, uid_t fsuid, u32 fin, s32 delta)
+{
+    struct nm_child_array *ch;
+    struct nm_snap_cache *c;
+
+    if (!w || nm_view_epoch_load() != epoch_snap)
+        return;
+    rcu_read_lock();
+    ch = rcu_dereference(node->children);
+    if (!ch || READ_ONCE(ch->gen) != snap->child_gen) {
+        rcu_read_unlock();
+        return;
+    }
+    rcu_read_unlock();
+    c = &snap->cache[(fsuid ^ (w >> 3)) & (NM_SNAP_CACHE_N - 1)];
+    spin_lock(&snap->cache_lock);
+    if (nm_view_epoch_load() == epoch_snap) {
+        c->final_flags = fin;
+        c->delta = delta;
+        c->uid = fsuid;
+        c->w = w;
+    }
+    spin_unlock(&snap->cache_lock);
+}
+
+static void nm_snap_sample(struct nm_node *node, struct nm_dir_snap *snap, uid_t fsuid, bool view,
+                           bool opaque, bool blocked, u32 *fin_out, s32 *delta_out)
+{
+    u32 epoch_snap = nm_view_epoch_load();
+    bool cacheable = (epoch_snap & 0x1FFFFFFFu) != 0;
+    u32 w = nm_snap_w_pack(epoch_snap, view, opaque, blocked);
+    u32 fin;
+    s32 delta = 0;
+
+    if (cacheable && nm_snap_cache_hit(snap, w, fsuid, fin_out, delta_out))
+        return;
+    fin = nm_snap_walk_final(snap, fsuid, view, opaque, blocked);
+    if (!blocked && delta_out) {
+        rcu_read_lock();
+        delta = nm_dir_delta(node, fsuid, view, opaque);
+        rcu_read_unlock();
+    }
+    *fin_out = fin;
+    if (delta_out)
+        *delta_out = delta;
+    if (cacheable)
+        nm_snap_cache_store(node, snap, epoch_snap, w, fsuid, fin, delta);
 }
 
 struct nm_snap_vtmp {
@@ -896,6 +1164,7 @@ static struct nm_dir_snap *nm_snap_alloc(u32 count, u32 nchild, u32 pool)
     snap = kzalloc(bytes, GFP_KERNEL);
     if (!snap) return NULL;
     atomic_set(&snap->refs, 1);
+    spin_lock_init(&snap->cache_lock);
     snap->bytes = (u32)bytes;
     snap->count = count;
     snap->cap = count;
@@ -931,7 +1200,7 @@ static void nm_snap_try_build(struct nm_node *node)
     bool got_pinned = false, perm_fail = false, transferred = false;
     const struct file_operations *orig_fop;
     struct nm_snap_collect collect;
-    unsigned long ver;
+    u32 gen;
     u32 nvirt = 0, i, bsz = 4096;
     int res;
 
@@ -939,7 +1208,7 @@ static void nm_snap_try_build(struct nm_node *node)
     rcu_read_lock();
     existing = rcu_dereference(node->snap);
     children = rcu_dereference(node->children);
-    if (existing && children && existing->ver == (unsigned long)children) {
+    if (existing && children && existing->child_gen == READ_ONCE(children->gen)) {
         rcu_read_unlock();
         return;
     }
@@ -949,7 +1218,7 @@ static void nm_snap_try_build(struct nm_node *node)
     children = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
     if (!children || !children->count || !node->pinned_path.dentry)
         goto perm_fail_locked;
-    if (node->snap && node->snap->ver == (unsigned long)children) {
+    if (node->snap && node->snap->child_gen == READ_ONCE(children->gen)) {
         mutex_unlock(&nm_mutex);
         return;
     }
@@ -992,7 +1261,7 @@ static void nm_snap_try_build(struct nm_node *node)
     path_get(&node->pinned_path);
     pinned = node->pinned_path;
     got_pinned = true;
-    ver = (unsigned long)children;
+    gen = READ_ONCE(children->gen);
     mutex_unlock(&nm_mutex);
 
     sort(vt, nvirt, sizeof(*vt), nm_snap_vtmp_cmp, NULL);
@@ -1014,7 +1283,8 @@ static void nm_snap_try_build(struct nm_node *node)
     }
     snap = nm_snap_alloc(collect.count + nvirt, nvirt, (u32)collect.pool_bytes);
     if (!snap) goto transient;
-    snap->ver = ver;
+    snap->child_gen = gen;
+    snap->bsz = bsz;
     memset(&collect, 0, sizeof(collect));
     collect.ctx.actor = nm_snap_collect_actor;
     collect.pass = 2;
@@ -1026,37 +1296,21 @@ static void nm_snap_try_build(struct nm_node *node)
     while (collect.vi < nvirt) nm_snap_put_virtual(&collect, collect.vi++);
     if (collect.wi > snap->cap) goto transient;
     snap->count = collect.wi;
-    {
-        u32 blk = 0, pos = 0, inblk = 0, names = 0, j;
-
-        for (j = 0; j < snap->count; j++) {
-            struct nm_snap_ent *e = &snap->entries[j];
-
-            if (inblk && inblk * 12 + names + 12 + e->len > bsz) {
-                blk++;
-                pos = blk * bsz;
-                inblk = 0;
-                names = 0;
-            }
-            e->off = pos;
-            pos += 12;
-            inblk++;
-            names += e->len;
-        }
-        snap->final_size = blk * bsz + inblk * 12 + names;
-    }
-
 
     mutex_lock(&nm_mutex);
-    if (rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex)) == (void *)ver &&
-        !(node->snap && node->snap->ver == ver) &&
-        atomic_long_read(&nm_snap_bytes) + snap->bytes <= NM_SNAP_GLOBAL_MAX) {
-        struct nm_dir_snap *old = node->snap;
+    {
+        struct nm_child_array *cur = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
 
-        atomic_long_add(snap->bytes, &nm_snap_bytes);
-        rcu_assign_pointer(node->snap, snap);
-        transferred = true;
-        if (old) nm_snap_put(old);
+        if (cur && READ_ONCE(cur->gen) == gen &&
+            !(node->snap && node->snap->child_gen == gen) &&
+            atomic_long_read(&nm_snap_bytes) + snap->bytes <= NM_SNAP_GLOBAL_MAX) {
+            struct nm_dir_snap *old = node->snap;
+
+            atomic_long_add(snap->bytes, &nm_snap_bytes);
+            rcu_assign_pointer(node->snap, snap);
+            transferred = true;
+            if (old) nm_snap_put(old);
+        }
     }
     mutex_unlock(&nm_mutex);
     goto cleanup;
@@ -1175,80 +1429,37 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 static void nm_snap_emit(struct dir_context *ctx, struct nm_dir_snap *snap, struct nm_dir_cursor *cur,
                          uid_t fsuid, bool native_view, bool opaque, bool uid_blocked)
 {
-    struct nm_node **kids = nm_snap_kids(snap);
-    char *pool = nm_snap_pool(snap);
+    struct nm_snap_layout l;
+    struct nm_snap_vis v;
     u32 i = cur->index >= 0 ? (u32)cur->index + 1 : 0;
 
+    nm_snap_cursor_load_layout(cur, &l);
+    cur->flags = (cur->flags & NM_CUR_DEDUPE) | (native_view ? NM_CUR_VIEW : 0) |
+                 (opaque ? NM_CUR_OPAQUE : 0);
     for (; i < snap->count; i++) {
-        struct nm_snap_ent *e = &snap->entries[i];
-        u32 kind = NM_SNAP_KIND(e);
-        struct nm_node *child = NM_SNAP_IDX(e) != NM_SNAP_NO_CHILD ? kids[NM_SNAP_IDX(e)] : NULL;
-        bool emit_native = false, emit_virtual = false;
-        const char *name = NULL;
-        u32 len = 0;
-        u64 ino = 0;
-        u8 dtype = DT_UNKNOWN;
+        struct nm_snap_layout next;
+        u32 off;
 
-        if (kind == NM_SNAP_KIND_DOT || !child) {
-            emit_native = true;
-        } else {
-            bool has_rule = false, whiteout = false, need = false;
-            u8 rc_dtype = DT_UNKNOWN;
-
-            rcu_guard();
-            {
-                struct nm_rule *rule = nm_select_rule(child, fsuid);
-
-                if (rule && !uid_blocked) {
-                    whiteout = !!(rule->flags & NM_FLAG_WHITEOUT);
-                    need = !native_view || nm_rule_needs_readdir(child, rule);
-                    rc_dtype = rule->d_type;
-                    has_rule = true;
-                }
-            }
-            if (uid_blocked || !has_rule) {
-                emit_native = kind != NM_SNAP_KIND_VIRTUAL;
-            } else if (whiteout) {
-                emit_native = false;
-            } else if (need) {
-                if (kind == NM_SNAP_KIND_BOTH &&
-                    (child->flags & NM_NODE_STOCK_EXISTS) &&
-                    child->v_ino == child->stock_ino)
-                    emit_native = true;
-                else {
-                    emit_virtual = true;
-                    dtype = rc_dtype;
-                }
-            } else {
-                emit_native = kind != NM_SNAP_KIND_VIRTUAL;
-            }
-        }
-        if (opaque && kind != NM_SNAP_KIND_DOT)
-            emit_native = false;
-        if (emit_virtual) {
-            name = nm_node_name(child);
-            len = child->name_len;
-            ino = child->v_ino;
-        } else if (emit_native) {
-            name = pool + e->name_off;
-            len = e->len;
-            ino = e->ino;
-            dtype = e->dtype;
-        }
+        nm_snap_classify(snap, i, fsuid, native_view, opaque, uid_blocked, &v);
         cur->index = (s32)i;
-        ctx->pos = nm_snap_pos_at(snap, (s32)i);
-        if (!emit_native && !emit_virtual)
+        if (!v.emit)
             continue;
-        ctx->pos = (loff_t)e->off;
-        if (unlikely(!dir_emit(ctx, name, len, ino, dtype))) {
+        off = nm_snap_pack_peek(&l, snap->bsz, v.len);
+        next = l;
+        nm_snap_pack_commit(&next, snap->bsz, v.len);
+        ctx->pos = (loff_t)off;
+        if (unlikely(!dir_emit(ctx, v.name, v.len, v.ino, v.dtype))) {
             cur->index = (s32)i - 1;
-            ctx->pos = (loff_t)e->off;
+            nm_snap_cursor_store_layout(cur, &l);
+            ctx->pos = (loff_t)off;
             return;
         }
+        l = next;
     }
     if (snap->count) {
         cur->index = (s32)snap->count - 1;
-        ctx->pos = (loff_t)snap->final_size;
+        nm_snap_cursor_store_layout(cur, &l);
+        ctx->pos = (loff_t)nm_snap_layout_final(&l);
     }
 }
 
@@ -1412,40 +1623,72 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     return ERR_PTR(-EOPNOTSUPP);
 }
 
-static bool nm_snap_seek_pin(struct file *file, struct nm_node *node, loff_t offset)
+static bool nm_snap_seek_pin(struct file *file, struct nm_node *node, int whence, loff_t offset,
+                             bool view, bool opaque)
 {
     struct nm_dir_snap *snap;
     struct nm_dir_cursor *cur;
-    s32 idx;
+    uid_t fsuid = current_fsuid().val;
+    bool blocked = nm_is_uid_blocked(fsuid);
+    loff_t target;
 
-    if (!node || offset <= 0) return false;
+    if (!node) return false;
     snap = nm_snap_acquire(node);
     if (!snap) return false;
-    idx = nm_snap_seek_index(snap, offset);
-    if (idx < -1) {
-        nm_snap_put(snap);
-        return false;
+    if (whence == SEEK_CUR) {
+        target = file->f_pos + offset;
+        if ((offset > 0 && target < file->f_pos) || (offset < 0 && target > file->f_pos))
+            goto fail;
+    } else if (whence == SEEK_SET) {
+        target = offset;
+    } else if (whence == SEEK_END) {
+        u32 fin = nm_snap_walk_final(snap, fsuid, view, opaque, blocked);
+
+        if (offset > 0 && (u64)offset > (u64)LLONG_MAX - fin)
+            goto fail;
+        target = (loff_t)fin + offset;
+    } else {
+        goto fail;
     }
-    cur = nm_dir_cursor_new(file, idx, false, snap);
+    if (target < 0) goto fail;
+    cur = nm_dir_cursor_new(file, 0, false, snap);
     nm_snap_put(snap);
     if (!cur) return false;
-    nm_dir_cursor_set_pos(file, offset);
+    if (view) cur->flags |= NM_CUR_VIEW;
+    if (opaque) cur->flags |= NM_CUR_OPAQUE;
+    nm_snap_layout_seek(snap, target, fsuid, view, opaque, blocked, cur);
+    nm_dir_cursor_set_pos(file, target);
     return true;
+fail:
+    nm_snap_put(snap);
+    return false;
 }
 
 static loff_t nm_hijacked_dir_llseek(struct file *file, loff_t offset, int whence)
 {
-    if (whence == SEEK_SET && !nm_dir_cursor_of(file)) {
+    if ((whence == SEEK_SET || whence == SEEK_CUR || whence == SEEK_END) && !nm_dir_cursor_of(file)) {
         struct nm_dir_ops *ops = nm_get_nm_fop(file->f_op);
         struct nm_node *node = NULL;
+        bool opaque = false;
+        uid_t fsuid = current_fsuid().val;
 
         if (ops) {
             rcu_read_lock();
             node = rcu_dereference(ops->node);
             rcu_read_unlock();
         }
-        if (node && nm_snap_seek_pin(file, node, offset))
-            return offset;
+        if (node && (node->flags & NM_NODE_HAS_OPAQUE) && !nm_is_uid_blocked(fsuid)) {
+            rcu_guard();
+            struct nm_rule *rule = nm_select_rule(node, fsuid);
+
+            if (rule && (rule->flags & NM_FLAG_OPAQUE))
+                opaque = true;
+        }
+        if (node && nm_snap_seek_pin(file, node, whence, offset, true, opaque)) {
+            struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
+
+            return cur ? file->f_pos : offset;
+        }
     }
     return nm_dir_cursor_llseek(file, offset, whence, nm_get_nm_fop(file->f_op)->orig_fop->llseek);
 }
@@ -1499,7 +1742,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     }
     if (cookie_mode) {
         if (likely(!uid_blocked))
-            nm_emit_virtual_children(ctx, dir_node, fsuid, true, cur->dedupe, cur);
+            nm_emit_virtual_children(ctx, dir_node, fsuid, true, !!(cur->flags & NM_CUR_DEDUPE), cur);
         return 0;
     }
     return nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
@@ -1806,6 +2049,17 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
 #endif
         return put_user(eflags, (int __user *)arg);
     }
+    if (((!compat && cmd == FS_IOC_GETVERSION)
+#ifdef CONFIG_COMPAT
+         || (compat && (cmd == FS_IOC32_GETVERSION || cmd == FS_IOC_GETVERSION))
+#endif
+        ) && nm_inode_is_virtual(inode) && nm_is_erofs_sb(inode->i_sb)) {
+#ifdef CONFIG_COMPAT
+        if (compat)
+            return put_user(0, (compat_uint_t __user *)arg);
+#endif
+        return put_user(0, (int __user *)arg);
+    }
     if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);
 
     switch (cmd) {
@@ -1909,6 +2163,44 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
+static void nm_immutable_fill_fixup(struct kstat *stat, struct nm_node *node, u32 bsz)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+    u8 sflags = node ? smp_load_acquire(&node->stock_flags) : 0;
+    bool compressed = !!(sflags & NM_STOCKF_COMPRESSED);
+
+    if (compressed)
+        stat->attributes |= STATX_ATTR_COMPRESSED;
+    stat->result_mask &= ~STATX_BTIME;
+    stat->btime = (struct timespec64){ };
+    if (sflags & NM_STOCKF_TIME) {
+        struct timespec64 ts = { .tv_sec = (s64)(s32)(node->stock_time >> 32),
+                                 .tv_nsec = (s32)(node->stock_time & 0xFFFFFFFFu) };
+
+        stat->atime = stat->mtime = stat->ctime = ts;
+    } else {
+        stat->atime.tv_nsec = stat->mtime.tv_nsec = stat->ctime.tv_nsec = 0;
+        stat->atime.tv_sec = stat->mtime.tv_sec;
+        stat->ctime.tv_sec = stat->mtime.tv_sec;
+    }
+    if (sflags & NM_STOCKF_UG) {
+        stat->uid = make_kuid(&init_user_ns, (uid_t)(node->stock_ug >> 32));
+        stat->gid = make_kgid(&init_user_ns, (gid_t)node->stock_ug);
+    }
+    if (bsz) {
+        stat->blksize = bsz;
+        if (sflags & NM_STOCKF_BLOCKS)
+            stat->blocks = node->stock_blocks;
+        else if (!compressed)
+            stat->blocks = (u64)((stat->size + (loff_t)bsz - 1) & ~((loff_t)bsz - 1)) >> 9;
+    }
+#ifdef STATX_CHANGE_COOKIE
+    stat->result_mask &= ~STATX_CHANGE_COOKIE;
+    stat->change_cookie = 0;
+#endif
+#endif
+}
+
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1955,20 +2247,19 @@ fill:
         struct nm_dir_snap *ss = nm_snap_acquire(info->node);
 
         if (ss) {
-            stat->size = ss->final_size;
+            uid_t fsuid = current_fsuid().val;
+            u32 fin;
+
+            nm_snap_sample(info->node, ss, fsuid, false, info->opaque,
+                           nm_is_uid_blocked(fsuid), &fin, NULL);
+            stat->size = fin;
             nm_snap_put(ss);
         }
     }
     if (inmutable) {
         stat->attributes |= STATX_ATTR_IMMUTABLE;
         stat->attributes_mask |= (STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
-        stat->result_mask &= ~STATX_BTIME;
-        stat->btime = (struct timespec64){ };
-        stat->atime.tv_nsec = stat->mtime.tv_nsec = stat->ctime.tv_nsec = 0;
-        stat->atime.tv_sec = stat->mtime.tv_sec;
-        stat->ctime.tv_sec = stat->mtime.tv_sec;
-#endif
+        nm_immutable_fill_fixup(stat, info->node, (u32)v_inode->i_sb->s_blocksize);
     }
     return 0;
 }
@@ -2015,11 +2306,11 @@ static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struc
 /** Directory operations **/
 static loff_t nm_dir_llseek(struct file *file, loff_t offset, int whence)
 {
-    if (whence == SEEK_SET && !nm_dir_cursor_of(file)) {
+    if ((whence == SEEK_SET || whence == SEEK_CUR || whence == SEEK_END) && !nm_dir_cursor_of(file)) {
         struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
 
-        if (info && info->node && nm_snap_seek_pin(file, info->node, offset))
-            return offset;
+        if (info && info->node && nm_snap_seek_pin(file, info->node, whence, offset, false, info->opaque))
+            return file->f_pos;
     }
     return nm_dir_cursor_llseek(file, offset, whence, default_llseek);
 }
@@ -2047,7 +2338,7 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
     }
     if (cur) {
         if (likely(!uid_blocked))
-            nm_emit_virtual_children(ctx, info->node, fsuid, false, cur->dedupe, cur);
+            nm_emit_virtual_children(ctx, info->node, fsuid, false, !!(cur->flags & NM_CUR_DEDUPE), cur);
         return 0;
     }
     return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->node, false, info->opaque,
@@ -2361,8 +2652,11 @@ static int nm_hijacked_getattr(IDMAP_ARG const struct path *path, struct kstat *
     rcu_read_lock();
     ops = nm_get_nm_iop(rcu_dereference(inode->i_op));
     node = ops ? rcu_dereference(ops->node) : NULL;
-    if (node && (READ_ONCE(node->flags) & NM_NODE_DIR_DELTA))
+    if (node && (READ_ONCE(node->flags) & NM_NODE_DIR_DELTA)) {
         flagged = atomic_inc_not_zero(&node->refs);
+        if (flagged)
+            held = true;
+    }
     if (node && !flagged) {
         held = atomic_inc_not_zero(&node->refs);
         if (held && (READ_ONCE(node->flags) & NM_NODE_DIR_DELTA))
@@ -2383,16 +2677,38 @@ static int nm_hijacked_getattr(IDMAP_ARG const struct path *path, struct kstat *
         res = ops->orig_iop->getattr(IDMAP_PATH(*path) path, stat, request_mask, query_flags);
 #endif
     }
-    if (likely(res == 0) && held && S_ISDIR(inode->i_mode)) {
-        struct nm_dir_snap *ss = nm_snap_acquire(node);
+    {
+        bool nlink_done = false;
 
-        if (ss) {
-            stat->size = ss->final_size;
-            nm_snap_put(ss);
+        if (likely(res == 0) && held && S_ISDIR(inode->i_mode)) {
+            struct nm_dir_snap *ss = nm_snap_acquire(node);
+
+            if (ss) {
+                uid_t fsuid = current_fsuid().val;
+                bool blocked = nm_is_uid_blocked(fsuid);
+                bool opaque = false, use_delta = flagged && !blocked;
+                u32 fin;
+                s32 delta = 0;
+
+                if (!blocked && (READ_ONCE(node->flags) & NM_NODE_HAS_OPAQUE)) {
+                    rcu_guard();
+                    struct nm_rule *self = nm_select_rule(node, fsuid);
+
+                    opaque = self && (self->flags & NM_FLAG_OPAQUE);
+                }
+                nm_snap_sample(node, ss, fsuid, true, opaque, blocked, &fin,
+                               use_delta ? &delta : NULL);
+                stat->size = fin;
+                if (use_delta) {
+                    nm_nlink_from_delta(stat, opaque, delta);
+                    nlink_done = true;
+                }
+                nm_snap_put(ss);
+            }
         }
+        if (likely(res == 0) && flagged && S_ISDIR(inode->i_mode) && !nlink_done)
+            nm_apply_dir_nlink(stat, node, current_fsuid().val, true);
     }
-    if (likely(res == 0) && flagged && S_ISDIR(inode->i_mode))
-        nm_apply_dir_nlink(stat, node, current_fsuid().val, true);
     if (held) nm_node_put(node);
     return res;
 }
@@ -2588,8 +2904,14 @@ static struct nm_child_array *nm_alloc_child_array(int count)
     size_t sz = ALIGN(sizeof(struct nm_child_array) + slots * sizeof(u32), 8) + count * sizeof(struct nm_child);
     struct nm_child_array *array = kmalloc(sz, GFP_KERNEL);
     if (array) {
+        u32 gen;
+
+        do {
+            gen = (u32)atomic_inc_return(&nm_child_gen_ctr);
+        } while (!gen);
         array->count = count;
         array->bucket_slots = slots;
+        array->gen = gen;
     }
     return array;
 }
@@ -2697,6 +3019,60 @@ static bool nm_child_dir_affects(struct nm_node *n, struct nm_rule_array *r)
     return false;
 }
 
+static void nm_capture_stock_time(struct nm_node *node, struct inode *si)
+{
+    if (!si || nm_inode_is_virtual(si)) return;
+    node->stock_time = ((u64)(u32)nm_inode_mtime_sec(si) << 32) | (u32)nm_inode_mtime_nsec(si);
+    smp_store_release(&node->stock_flags, READ_ONCE(node->stock_flags) | NM_STOCKF_TIME);
+}
+
+static void nm_capture_ancestor_epoch(struct nm_node *node)
+{
+    struct nm_node *p;
+
+    if (smp_load_acquire(&node->stock_flags) & NM_STOCKF_TIME) return;
+    for (p = node->parent; p; p = p->parent) {
+        struct inode *pi;
+
+        if (!p->pinned_path.dentry) continue;
+        pi = d_backing_inode(p->pinned_path.dentry);
+        if (pi && !nm_inode_is_virtual(pi) && nm_is_erofs_sb(pi->i_sb)) {
+            nm_capture_stock_time(node, pi);
+            return;
+        }
+    }
+}
+
+static void nm_capture_stock_meta(struct nm_node *node, struct inode *si, const struct path *spath)
+{
+    u8 flags;
+
+    if (!si || nm_inode_is_virtual(si)) return;
+    nm_capture_stock_time(node, si);
+    node->stock_ug = ((u64)(u32)from_kuid(&init_user_ns, si->i_uid) << 32) |
+                     (u32)from_kgid(&init_user_ns, si->i_gid);
+    node->stock_blocks = si->i_blocks > (u64)UINT_MAX ? UINT_MAX : (u32)si->i_blocks;
+    flags = READ_ONCE(node->stock_flags) | NM_STOCKF_UG | NM_STOCKF_BLOCKS;
+    if (spath && nm_is_erofs_sb(si->i_sb) && si->i_op && si->i_op->getattr) {
+        struct kstat tmp;
+        int r;
+
+        memset(&tmp, 0, sizeof(tmp));
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+        r = si->i_op->getattr(spath->mnt, spath->dentry, &tmp);
+#else
+        r = si->i_op->getattr(IDMAP_PATH(*spath) spath, &tmp, STATX_BASIC_STATS, 0);
+#endif
+        if (!r) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+            if (tmp.attributes & STATX_ATTR_COMPRESSED)
+                flags |= NM_STOCKF_COMPRESSED;
+#endif
+        }
+    }
+    smp_store_release(&node->stock_flags, flags);
+}
+
 static void nm_snapshot_stock_locked(struct nm_node *node)
 {
     struct nm_node *parent = node->parent;
@@ -2705,8 +3081,15 @@ static void nm_snapshot_stock_locked(struct nm_node *node)
     struct qstr q;
     struct dentry *d, *res;
 
-    if (!parent || !parent->pinned_path.dentry) return;
-    if (node->flags & (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT)) return;
+    if (!parent) return;
+    if (node->flags & (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT)) {
+        nm_capture_ancestor_epoch(node);
+        return;
+    }
+    if (!parent->pinned_path.dentry) {
+        nm_capture_ancestor_epoch(node);
+        return;
+    }
     pi = d_backing_inode(parent->pinned_path.dentry);
     if (!pi || nm_inode_is_virtual(pi)) return;
     ops = nm_get_dir_ops(pi);
@@ -2745,23 +3128,31 @@ static void nm_snapshot_stock_locked(struct nm_node *node)
 #endif
     if (!d) return;
     if (IS_ERR(d)) {
-        if (PTR_ERR(d) == -ENOENT)
+        if (PTR_ERR(d) == -ENOENT) {
             node->flags |= NM_NODE_STOCK_ABSENT;
+            nm_capture_stock_time(node, pi);
+        }
         return;
     }
     if (IS_ERR(res)) {
-        if (PTR_ERR(res) == -ENOENT)
+        if (PTR_ERR(res) == -ENOENT) {
             node->flags |= NM_NODE_STOCK_ABSENT;
+            nm_capture_stock_time(node, pi);
+        }
         dput(d);
         return;
     }
     si = d_inode(d);
     if (si && !nm_inode_is_virtual(si)) {
+        struct path spath = { .mnt = parent->pinned_path.mnt, .dentry = d };
+
         node->stock_dtype = nm_mode_to_dtype(si->i_mode);
         node->stock_ino = si->i_ino;
         node->flags |= NM_NODE_STOCK_EXISTS;
+        nm_capture_stock_meta(node, si, &spath);
     } else if (!si) {
         node->flags |= NM_NODE_STOCK_ABSENT;
+        nm_capture_stock_time(node, pi);
     }
     dput(d);
 }
@@ -2925,8 +3316,10 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     after = nm_rules_need_readdir(node, array);
     proxy_before = nm_node_needs_proxy(node, old);
 
-    if (!array)
+    if (!array) {
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
+        WRITE_ONCE(node->stock_flags, 0);
+    }
 
     if (array) nm_snapshot_stock_locked(node);
     if ((node->flags & NM_NODE_STOCK_EXISTS) && array) {
@@ -2959,6 +3352,7 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (parent && proxy_before && !proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count - 1);
     if (old && old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
+    nm_view_epoch_bump();
 }
 
 static void nm_retire_array_locked(struct nm_rule_array *arr)
@@ -2976,6 +3370,7 @@ static void nm_retire_node_locked(struct nm_node *node)
     nm_put_pinned_path_locked(node);
     RCU_INIT_POINTER(node->rules, NULL);
     RCU_INIT_POINTER(node->snap, NULL);
+    nm_view_epoch_bump();
     if (snap) nm_snap_put(snap);
     node->flags &= ~NM_NODE_DIR_DELTA;
     node->next = nm_retired_nodes;
@@ -3055,6 +3450,7 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
     nm_publish_rules_locked(node, NULL, old);
     nm_put_pinned_path_locked(node);
     node->pinned_path = anchor;
+    nm_view_epoch_bump();
     ch = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
     for (int i = 0; i < ch->count; i++) {
         struct nm_node *child = nm_entries(ch)[i].node;
@@ -3174,8 +3570,11 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     bool record, nativable;
     bool supported = nm_is_native_fs_supported(parent->dentry->d_sb);
 
-    if (READ_ONCE(node->parent) != parent_node)
+    if (READ_ONCE(node->parent) != parent_node) {
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
+        WRITE_ONCE(node->stock_flags, 0);
+        nm_view_epoch_bump();
+    }
 
     rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     {
@@ -3212,7 +3611,11 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     struct path path;
     int err = vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path);
     if (err == -ENOENT) {
-        if (record) node->flags |= NM_NODE_STOCK_ABSENT;
+        if (record) {
+            node->flags |= NM_NODE_STOCK_ABSENT;
+            nm_capture_ancestor_epoch(node);
+            nm_view_epoch_bump();
+        }
         return;
     }
     if (err) return;
@@ -3235,11 +3638,13 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
             }
             if (same && supported) node->flags |= NM_NODE_STOCK_SAME_TYPE;
             else node->flags &= ~NM_NODE_STOCK_SAME_TYPE;
+            nm_capture_stock_meta(node, inode, &path);
         }
         if (nativable && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
             node->v_ino = inode->i_ino;
             node->flags |= NM_NODE_NATIVE_FILE;
         }
+        nm_view_epoch_bump();
     }
     path_put(&path);
 }
@@ -3488,6 +3893,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (attach_parent) {
         rcu_assign_pointer(node->rules, array);
+        nm_view_epoch_bump();
         if ((err = nm_generate_virtual_topology(node, uid))) {
             if (fresh) {
                 nm_delete_child_locked(node, false);
@@ -3495,10 +3901,12 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
             } else {
                 RCU_INIT_POINTER(node->rules, NULL);
                 nm_retire_array_locked(array);
+                nm_view_epoch_bump();
             }
             return err;
         }
         nm_node_dir_delta_recompute(node);
+        nm_view_epoch_bump();
         if (fresh) hash_add(nm_nodes_ht, &node->ht_node, node->path_hash);
     } else {
         nm_publish_rules_locked(node, array, old);
