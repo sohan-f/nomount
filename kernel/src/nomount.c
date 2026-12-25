@@ -804,12 +804,13 @@ static void nm_snap_put_virtual(struct nm_snap_collect *c, u32 v)
 {
     struct nm_dir_snap *snap = c->snap;
     struct nm_node **kids = nm_snap_kids(snap);
-    struct nm_snap_ent *e = &snap->entries[c->wi++];
+    struct nm_snap_ent *e;
 
     if (c->wi >= snap->cap || c->side_count >= snap->nchild) {
         c->bad = c->permanent = true;
         return;
     }
+    e = &snap->entries[c->wi++];
     e->ino = c->vt[v].child->v_ino;
     e->name_off = 0;
     e->len = (u8)c->vt[v].len;
