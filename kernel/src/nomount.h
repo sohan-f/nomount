@@ -47,6 +47,7 @@
 #define NM_NODE_STOCK_EXISTS (1 << 3)
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
+#define NM_STOCKF_COMPRESSED (1 << 0)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -115,6 +116,7 @@ struct nm_child_array {
     int count;
     u16 bucket_slots;
     u64 bloom[2];
+    u32 gen;
     u32 starts[] __aligned(4);
 };
 
@@ -149,6 +151,12 @@ struct nm_node {
     u16 name_hash;
     u8 flags;
     u8 stock_dtype;
+    u8 stock_flags;
+    u8 lex_flags;
+    u32 lex_gen;
+    u32 lex_uid;
+    u32 lex_size;
+    s32 lex_delta;
     int needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
@@ -226,6 +234,7 @@ static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
+static u8 nm_lex_flags(struct nm_node *node);
 
 /* ============================ */
 /* NOMOUNT PAYLOAD PROTOCOL     */
@@ -381,6 +390,7 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
+    if (!r_inode) return;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     v_inode->i_atime_sec = r_inode->i_atime_sec;
     v_inode->i_atime_nsec = r_inode->i_atime_nsec;
@@ -537,6 +547,16 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
         return true;
 
     return false;
+}
+
+static inline bool nm_is_erofs_sb(struct super_block *sb)
+{
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+    return sb->s_magic == EROFS_SUPER_MAGIC_V1;
+#else
+    (void)sb;
+    return false;
+#endif
 }
 
 static inline bool nm_is_immutable_fs(struct super_block *sb)
