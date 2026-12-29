@@ -47,6 +47,7 @@
 #define NM_NODE_STOCK_EXISTS (1 << 3)
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
+#define NM_STOCKF_COMPRESSED (1 << 0)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -149,6 +150,13 @@ struct nm_node {
     u16 name_hash;
     u8 flags;
     u8 stock_dtype;
+    u8 stock_flags;
+    u8 lex_flags;
+    u32 lex_gen;
+    u32 lex_ver;
+    u32 lex_uid;
+    u32 lex_size;
+    s32 lex_delta;
     int needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
@@ -538,6 +546,16 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
         return true;
 
     return false;
+}
+
+static inline bool nm_is_erofs_sb(struct super_block *sb)
+{
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+    return sb->s_magic == EROFS_SUPER_MAGIC_V1;
+#else
+    (void)sb;
+    return false;
+#endif
 }
 
 static inline bool nm_is_immutable_fs(struct super_block *sb)

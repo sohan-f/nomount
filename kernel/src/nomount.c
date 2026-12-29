@@ -198,13 +198,13 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_gid = r_inode->i_gid;
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
-        set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
+        set_nlink(inode, S_ISDIR(r_inode->i_mode) ? (r_inode->i_nlink ? r_inode->i_nlink : 2) : 1);
         if (!nm_is_immutable_fs(inode->i_sb))
             nm_sync_inode_times(inode, r_inode);
         else if (inode->i_sb->s_root)
             nm_sync_inode_times(inode, d_backing_inode(inode->i_sb->s_root));
         inode->i_mapping = r_inode->i_mapping;
-        inode->i_generation = r_inode->i_generation;
+        inode->i_generation = nm_is_erofs_sb(inode->i_sb) ? 0 : r_inode->i_generation;
         inode->i_op = (!S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
         inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : ((r_inode->i_fop && r_inode->i_fop->mmap_prepare) ? &nm_file_fops_mmap_prepare : &nm_file_fops);
@@ -725,6 +725,40 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
     if (cur) cur->index = (s32)id;
 }
 
+static int nm_dir_delta(struct nm_node *dir, uid_t uid, bool native_view, bool opaque)
+{
+    struct nm_child_array *a;
+    int delta = 0;
+    u32 i;
+
+    rcu_guard();
+    a = rcu_dereference(dir->children);
+    if (!a) return 0;
+    for (i = 0; i < (u32)a->count; i++) {
+        struct nm_node *c = nm_entries(a)[i].node;
+        struct nm_rule *r = nm_select_rule(c, uid);
+        bool stock_dir, vdir;
+
+        if (!r) continue;
+        stock_dir = (c->flags & NM_NODE_STOCK_EXISTS) && c->stock_dtype == DT_DIR;
+        vdir = !(r->flags & NM_FLAG_WHITEOUT) &&
+               ((r->flags & NM_FLAG_VIRTUAL_DIR) ? DT_DIR : r->d_type) == DT_DIR &&
+               (!native_view || nm_rule_needs_readdir(c, r));
+        delta += opaque ? (int)vdir : (int)vdir - (int)stock_dir;
+    }
+    return delta;
+}
+
+static void nm_dir_adjust(struct kstat *stat, struct nm_node *node, uid_t fsuid,
+                          bool native_view, bool opaque)
+{
+    int n;
+
+    if (!node || nm_is_uid_blocked(fsuid)) return;
+    n = (opaque ? 2 : (int)stat->nlink) + nm_dir_delta(node, fsuid, native_view, opaque);
+    stat->nlink = n < 2 ? 2 : (u32)n;
+}
+
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
                            struct nm_node *dir_node, bool native_view, bool opaque, uid_t fsuid, bool uid_blocked)
 {
@@ -867,6 +901,18 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         return res;
     }
     return ERR_PTR(-EOPNOTSUPP);
+}
+
+static bool nm_node_opaque(struct nm_node *node)
+{
+    struct nm_rule *r;
+
+    if ((node->flags & NM_NODE_HAS_OPAQUE) && !nm_is_uid_blocked(current_fsuid().val)) {
+        rcu_guard();
+        r = nm_select_rule(node, current_fsuid().val);
+        if (r && (r->flags & NM_FLAG_OPAQUE)) return true;
+    }
+    return false;
 }
 
 static loff_t nm_hijacked_dir_llseek(struct file *file, loff_t offset, int whence)
@@ -1196,6 +1242,28 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
     struct inode *inode = file_inode(filp);
     struct nm_inode_info *info = inode->i_private;
     struct file *real_file = filp->private_data;
+
+    if (nm_inode_is_virtual(inode) && nm_is_erofs_sb(inode->i_sb) &&
+        (cmd == FS_IOC_GETFLAGS || cmd == FS_IOC_GETVERSION
+#ifdef CONFIG_COMPAT
+         || cmd == FS_IOC32_GETFLAGS || cmd == FS_IOC32_GETVERSION
+#endif
+        )) {
+        bool gv = cmd == FS_IOC_GETVERSION
+#ifdef CONFIG_COMPAT
+                  || cmd == FS_IOC32_GETVERSION
+#endif
+                  ;
+        int v = gv ? 0 : FS_IMMUTABLE_FL
+#ifdef FS_VERITY_FL
+                | (IS_VERITY(inode) ? FS_VERITY_FL : 0)
+#endif
+                ;
+#ifdef CONFIG_COMPAT
+        if (compat) return put_user(v, (compat_uint_t __user *)arg);
+#endif
+        return put_user(v, (int __user *)arg);
+    }
     if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);
 
     switch (cmd) {
@@ -1324,6 +1392,44 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 }
 
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
+static int nm_hijacked_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
+#else
+static int nm_hijacked_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32 request_mask, unsigned int query_flags)
+#endif
+{
+#ifdef NM_HAS_GETATTR_REQUEST_MASK
+    struct dentry *dentry = path->dentry;
+#endif
+    struct inode *v_inode = d_backing_inode(dentry);
+    struct nm_dir_ops *dops = nm_get_nm_iop(smp_load_acquire(&v_inode->i_op));
+    struct nm_node *node;
+    int res;
+
+    if (!dops) return -EIO;
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+    res = (dops->orig_iop && dops->orig_iop->getattr) ? dops->orig_iop->getattr(mnt, dentry, stat) :
+          (generic_fillattr(IDMAP_CALL v_inode, stat), 0);
+#else
+    res = (dops->orig_iop && dops->orig_iop->getattr) ?
+          dops->orig_iop->getattr(IDMAP_PATH(*path) path, stat, request_mask, query_flags) :
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+          (generic_fillattr(IDMAP_CALL request_mask, v_inode, stat), 0);
+#else
+          (generic_fillattr(IDMAP_CALL v_inode, stat), 0);
+#endif
+#endif
+    if (res) return res;
+    rcu_read_lock();
+    node = rcu_dereference(dops->node);
+    if (node && !atomic_inc_not_zero(&node->refs)) node = NULL;
+    rcu_read_unlock();
+    if (!node) return res;
+    nm_dir_adjust(stat, node, current_fsuid().val, true, nm_node_opaque(node));
+    nm_node_put(node);
+    return res;
+}
+
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
 static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32 request_mask, unsigned int query_flags)
@@ -1350,6 +1456,8 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         stat->ino = v_inode->i_ino;
         stat->dev = v_inode->i_sb->s_dev;
         stat->mode = nm_visible_mode(stat->mode);
+        if (S_ISDIR(v_inode->i_mode))
+            nm_dir_adjust(stat, info->node, current_fsuid().val, false, info->opaque);
     }
     return res;
 
@@ -1359,10 +1467,32 @@ fill:
 #else
     generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
+    if (S_ISDIR(v_inode->i_mode))
+        nm_dir_adjust(stat, info->node, current_fsuid().val, false, info->opaque);
 #ifdef NM_HAS_GETATTR_REQUEST_MASK
     if (immutable) {
+        u32 bsz = (u32)v_inode->i_sb->s_blocksize;
         stat->attributes |= STATX_ATTR_IMMUTABLE;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+        if (info->node && (READ_ONCE(info->node->stock_flags) & NM_STOCKF_COMPRESSED))
+            stat->attributes |= STATX_ATTR_COMPRESSED;
+#endif
         stat->attributes_mask |= (STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+        stat->result_mask &= ~(STATX_BTIME
+#ifdef STATX_CHANGE_COOKIE
+                               | STATX_CHANGE_COOKIE
+#endif
+                              );
+        stat->btime = (struct timespec64){ };
+        stat->atime.tv_nsec = stat->mtime.tv_nsec = stat->ctime.tv_nsec = 0;
+        stat->atime.tv_sec = stat->ctime.tv_sec = stat->mtime.tv_sec;
+        stat->blksize = bsz;
+        stat->blocks = (u64)((stat->size + (loff_t)bsz - 1) & ~((loff_t)bsz - 1)) >> 9;
+#ifdef STATX_CHANGE_COOKIE
+        stat->change_cookie = 0;
+#endif
+#endif
     }
 #endif
     return 0;
@@ -1767,6 +1897,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
         ops->fake_iop.unlink = nm_hijacked_unlink;
         ops->fake_iop.rename = nm_hijacked_rename;
         ops->fake_iop.rmdir  = nm_hijacked_rmdir;
+        ops->fake_iop.getattr = nm_hijacked_getattr;
         if (iop->link) ops->fake_iop.link = nm_hijacked_link;
     }
     if (fop) {
@@ -1933,10 +2064,11 @@ static struct nm_node *nm_alloc_node(const char *path, u16 len, u32 hash)
     if (!node) return ERR_PTR(-ENOMEM);
 
     atomic_set(&node->refs, 1);
+    node->lex_ver = 1;
     memcpy(node->path, path, len);
     node->path_len = len;
     node->path_hash = hash;
-    node->v_ino = hash;
+    node->v_ino = (hash & 0xFFFFFF) | 1;
     return node;
 }
 
@@ -2139,6 +2271,68 @@ static struct nm_rule_array nm_virtual_parent_rules = {
     .rules = { { .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR } },
 };
 
+static bool nm_rules_same_type(struct nm_node *node, struct nm_rule_array *rules)
+{
+    for (int i = 0; rules && i < rules->count; i++) {
+        struct nm_rule *r = &rules->rules[i];
+        u8 want;
+
+        if (r->flags & NM_FLAG_WHITEOUT) continue;
+        want = (r->flags & NM_FLAG_VIRTUAL_DIR) ? DT_DIR : r->d_type;
+        if (want != node->stock_dtype) return false;
+    }
+    return true;
+}
+
+static void nm_snapshot_stock_locked(struct nm_node *node)
+{
+    struct nm_node *parent = node->parent;
+    struct inode *pi, *si;
+    struct nm_dir_ops *ops;
+    struct qstr q;
+    struct dentry *d, *res;
+
+    if (!parent || !parent->pinned_path.dentry) return;
+    node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE);
+    pi = d_backing_inode(parent->pinned_path.dentry);
+    if (!pi || nm_inode_is_virtual(pi)) return;
+    ops = nm_get_dir_ops(pi);
+    if (!ops || !ops->orig_iop || !ops->orig_iop->lookup || !inode_trylock(pi)) return;
+    q.name = nm_node_name(node);
+    q.len = node->name_len;
+    q.hash = full_name_hash(parent->pinned_path.dentry, q.name, q.len);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
+    {
+        DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
+
+        d = d_alloc_parallel(parent->pinned_path.dentry, &q, &wq);
+        if (!IS_ERR(d) && d_in_lookup(d)) {
+            res = ops->orig_iop->lookup(pi, d, 0);
+            d_lookup_done(d);
+            if (res && res != d) { dput(d); d = res; }
+        } else res = NULL;
+    }
+#else
+    d = d_alloc(parent->pinned_path.dentry, &q);
+    res = d ? ops->orig_iop->lookup(pi, d, 0) : NULL;
+    if (res && res != d) { dput(d); d = res; }
+#endif
+    inode_unlock(pi);
+    if (IS_ERR(d)) {
+        if (PTR_ERR(d) == -ENOENT) node->flags |= NM_NODE_STOCK_ABSENT;
+        return;
+    }
+    if (!d) return;
+    si = d_inode(d);
+    if (si && !nm_inode_is_virtual(si)) {
+        node->stock_dtype = nm_mode_to_dtype(si->i_mode);
+        node->stock_ino = si->i_ino;
+        node->flags |= NM_NODE_STOCK_EXISTS;
+    } else if (!si)
+        node->flags |= NM_NODE_STOCK_ABSENT;
+    dput(d);
+}
+
 static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *array, struct nm_rule_array *old)
 {
     struct nm_node *parent = node->parent;
@@ -2147,19 +2341,14 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     bool proxy_before = nm_node_needs_proxy(node, old);
     bool proxy_after;
 
-    if (!array)
+    if (!array) {
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
+        WRITE_ONCE(node->stock_flags, 0);
+    } else
+        nm_snapshot_stock_locked(node);
 
     if ((node->flags & NM_NODE_STOCK_EXISTS) && array) {
-        bool same = true;
-        for (int i = 0; i < array->count; i++) {
-            struct nm_rule *r = &array->rules[i];
-            u8 want;
-            if (r->flags & NM_FLAG_WHITEOUT) continue;
-            want = (r->flags & NM_FLAG_VIRTUAL_DIR) ? DT_DIR : r->d_type;
-            if (want != node->stock_dtype) { same = false; break; }
-        }
-        if (same) node->flags |= NM_NODE_STOCK_SAME_TYPE;
+        if (nm_rules_same_type(node, array)) node->flags |= NM_NODE_STOCK_SAME_TYPE;
         else node->flags &= ~NM_NODE_STOCK_SAME_TYPE;
     }
     if (node->flags & NM_NODE_NATIVE_FILE) {
@@ -2175,6 +2364,8 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     if (parent && !before && after) WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
     if (parent && !proxy_before && proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count + 1);
     rcu_assign_pointer(node->rules, array);
+    WRITE_ONCE(node->lex_ver, READ_ONCE(node->lex_ver) + 1);
+    if (parent) WRITE_ONCE(parent->lex_ver, READ_ONCE(parent->lex_ver) + 1);
     if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (parent && proxy_before && !proxy_after) WRITE_ONCE(parent->needs_proxy_count, parent->needs_proxy_count - 1);
     if (old && old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
@@ -2384,33 +2575,39 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
 static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
 {
     struct nm_rule_array *rules;
-    bool record, nativable;
+    bool record, nativable, supported = nm_is_native_fs_supported(parent->dentry->d_sb);
+    bool emitting = false, has_whiteout = false, has_dir_rule = false;
 
-    if (READ_ONCE(node->parent) != parent_node)
+    if (READ_ONCE(node->parent) != parent_node) {
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
-
-    if (!nm_is_native_fs_supported(parent->dentry->d_sb)) return;
+        WRITE_ONCE(node->stock_flags, 0);
+    }
 
     rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     {
         struct inode *pi = d_backing_inode(parent->dentry);
         record = pi && !IS_ENCRYPTED(pi);
     }
-    nativable = rules && !rules->rules[0].flags && rules->rules[0].r_path.dentry &&
+    nativable = supported && rules && !rules->rules[0].flags && rules->rules[0].r_path.dentry &&
                 !rcu_access_pointer(parent_node->rules);
     if (nativable) {
         struct inode *bi = d_backing_inode(rules->rules[0].r_path.dentry);
         nativable = bi && S_ISREG(bi->i_mode);
     }
-    if (!record && !nativable) return;
-    if (record && rules) {
-        bool emitting = false, has_whiteout = false;
+    if (rules) {
         for (int i = 0; i < rules->count; i++) {
             if (rules->rules[i].flags & NM_FLAG_WHITEOUT) has_whiteout = true;
             else emitting = true;
+            if ((rules->rules[i].flags & NM_FLAG_VIRTUAL_DIR) || rules->rules[i].d_type == DT_DIR)
+                has_dir_rule = true;
         }
-        if (!emitting && !has_whiteout) return;
     }
+    if (!supported) {
+        if (!has_whiteout && !has_dir_rule) return;
+        nativable = false;
+    }
+    if (!record && !nativable) return;
+    if (record && rules && !emitting && !has_whiteout) return;
 
     struct path path;
     int err = vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path);
@@ -2423,20 +2620,25 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     struct inode *inode = d_backing_inode(path.dentry);
     if (path.dentry->d_parent == parent->dentry) {
         if (record) {
-            u8 stock = nm_mode_to_dtype(inode->i_mode);
-            bool same = true;
-            node->stock_dtype = stock;
+            node->stock_dtype = nm_mode_to_dtype(inode->i_mode);
             node->stock_ino = inode->i_ino;
             if (inode->i_nlink == 1) node->v_ino = inode->i_ino;
             node->flags |= NM_NODE_STOCK_EXISTS;
-            for (int i = 0; rules && i < rules->count; i++) {
-                struct nm_rule *r = &rules->rules[i];
-                u8 want;
-                if (r->flags & NM_FLAG_WHITEOUT) continue;
-                want = (r->flags & NM_FLAG_VIRTUAL_DIR) ? DT_DIR : r->d_type;
-                if (want != stock) { same = false; break; }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+            if (nm_is_erofs_sb(inode->i_sb) && inode->i_op && inode->i_op->getattr) {
+                struct kstat tmp;
+
+                memset(&tmp, 0, sizeof(tmp));
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+                if (!inode->i_op->getattr(path.mnt, path.dentry, &tmp) &&
+                    (tmp.attributes & STATX_ATTR_COMPRESSED)) node->stock_flags |= NM_STOCKF_COMPRESSED;
+#else
+                if (!inode->i_op->getattr(IDMAP_PATH(path) &path, &tmp, STATX_BASIC_STATS, 0) &&
+                    (tmp.attributes & STATX_ATTR_COMPRESSED)) node->stock_flags |= NM_STOCKF_COMPRESSED;
+#endif
             }
-            if (same) node->flags |= NM_NODE_STOCK_SAME_TYPE;
+#endif
+            if (supported && nm_rules_same_type(node, rules)) node->flags |= NM_NODE_STOCK_SAME_TYPE;
         }
         if (nativable && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
             node->v_ino = inode->i_ino;
