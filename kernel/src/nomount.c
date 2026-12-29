@@ -16,6 +16,9 @@
 
 /** UID gating **/
 static bool nm_block_isolated_uids = false;
+static bool nm_erofs_bulk = true;
+module_param(nm_erofs_bulk, bool, 0644);
+MODULE_PARM_DESC(nm_erofs_bulk, "bulk stock-run emission in EROFS lex stream (bench A/B)");
 static DEFINE_STATIC_KEY_FALSE(nm_uid_check_key);
 
 static __always_inline bool nm_uid_check_live(void)
@@ -1333,7 +1336,7 @@ static int nm_erofs_emit_stream(struct file *file, struct dir_context *ctx,
 
         /* Bulk stock run: emit cache entries directly until the next virtual
          * name (or a dot); the immutable pinned cache needs no per-entry RCU. */
-        if (!opaque && cache && cache->has_stock && w.snext < cache->stock_count) {
+        if (nm_erofs_bulk && !opaque && cache && cache->has_stock && w.snext < cache->stock_count) {
             char bname[NAME_MAX + 1];
             u32 blen = 0, consumed = 0;
             bool have_v = false, bulk_ok = true, stale_mid = false;
