@@ -1271,6 +1271,17 @@ static struct nm_dir_cursor *nm_erofs_cursor_save(struct file *file,
     return cur;
 }
 
+/* parent_ino() was removed in 6.12 in favour of d_parent_ino(); same lookup. */
+static inline ino_t nm_parent_ino(struct dentry *dentry)
+{
+    ino_t res;
+
+    spin_lock(&dentry->d_lock);
+    res = dentry->d_parent->d_inode->i_ino;
+    spin_unlock(&dentry->d_lock);
+    return res;
+}
+
 static int nm_erofs_emit_stream(struct file *file, struct dir_context *ctx,
                                 struct nm_node *dir_node,
                                 struct nm_erofs_dir_cache *cache, u32 fin,
@@ -1289,7 +1300,7 @@ static int nm_erofs_emit_stream(struct file *file, struct dir_context *ctx,
     w.bsz = cache && cache->bsz ? cache->bsz : 4096;
     w.snap_ver = smp_load_acquire(&dir_node->lex_ver);
     w.dot_ino = file_inode(file)->i_ino;
-    w.dotdot_ino = file->f_path.dentry ? parent_ino(file->f_path.dentry) : 0;
+    w.dotdot_ino = file->f_path.dentry ? nm_parent_ino(file->f_path.dentry) : 0;
 
     if (cur && cur->lex_mode) {
         if (cur->cache == cache && cur->dir_node == dir_node && cur->fsuid == fsuid &&
