@@ -1235,6 +1235,42 @@ static bool nm_node_opaque(struct nm_node *node)
     return r && (r->flags & NM_FLAG_OPAQUE);
 }
 
+/* Park pre-entry walk state in the lex cursor; ctx->pos must already be pos. */
+static struct nm_dir_cursor *nm_erofs_cursor_save(struct file *file,
+                                                  const struct nm_erofs_walk *saved,
+                                                  struct nm_node *dir_node,
+                                                  struct nm_erofs_dir_cache *cache,
+                                                  uid_t fsuid, bool opaque, loff_t pos,
+                                                  struct nm_dir_cursor *cur)
+{
+    if (!cur) {
+        cur = nm_dir_cursor_new(file, -1, false);
+        if (!cur) return NULL;
+        if (!atomic_inc_not_zero(&dir_node->refs)) {
+            nm_dir_cursor_drop(file, cur);
+            return NULL;
+        }
+        cur->cache = cache;
+        atomic_inc(&cache->refs);
+        cur->dir_node = dir_node;
+    }
+    cur->lex_mode = true;
+    cur->opaque = opaque;
+    cur->fsuid = fsuid;
+    cur->lex_ver = saved->snap_ver;
+    cur->index = -1;
+    cur->dedupe = false;
+    cur->snext = saved->snext;
+    cur->soff = saved->soff;
+    cur->vnext = saved->vnext;
+    cur->dot_state = saved->dot_state;
+    cur->blk_base = saved->blk_base;
+    cur->inblk = saved->inblk;
+    cur->names = saved->names;
+    cur->v_pos = pos;
+    return cur;
+}
+
 static int nm_erofs_emit_stream(struct file *file, struct dir_context *ctx,
                                 struct nm_node *dir_node,
                                 struct nm_erofs_dir_cache *cache, u32 fin,
@@ -1284,7 +1320,103 @@ static int nm_erofs_emit_stream(struct file *file, struct dir_context *ctx,
         struct nm_erofs_walk saved = w;
         struct nm_erofs_cand cand;
 
-        if (!nm_erofs_walk_step(&w, vbuf, &cand)) break;
+        /* Bulk stock run: emit cache entries directly until the next virtual
+         * name (or a dot); the immutable pinned cache needs no per-entry RCU. */
+        if (!opaque && cache && cache->has_stock && w.snext < cache->stock_count) {
+            char bname[NAME_MAX + 1];
+            u32 blen = 0, consumed = 0;
+            bool have_v = false, bulk_ok = true, stale_mid = false;
+
+            rcu_read_lock();
+            if (smp_load_acquire(&dir_node->lex_ver) == w.snap_ver) {
+                struct nm_child_array *arr = rcu_dereference(dir_node->children);
+
+                if (arr && w.vnext < (u32)arr->count) {
+                    struct nm_node *v = nm_entries(arr)[nm_lex_order(arr)[w.vnext]].node;
+
+                    if (v->name_len <= NAME_MAX) {
+                        memcpy(bname, nm_node_name(v), v->name_len);
+                        blen = v->name_len;
+                        have_v = true;
+                    } else {
+                        bulk_ok = false;
+                    }
+                }
+            } else {
+                bulk_ok = false;
+            }
+            rcu_read_unlock();
+
+            if (bulk_ok) {
+                while (w.snext < cache->stock_count) {
+                    const char *sname = cache->names + w.soff;
+                    u32 slen = cache->lens[w.snext];
+                    u64 ino;
+                    unsigned int dtype;
+                    bool wrap;
+                    u32 pos;
+
+                    if (slen >= 1 && slen <= 2 && sname[0] == '.' &&
+                        (slen == 1 || sname[1] == '.'))
+                        break;
+                    if (have_v && nm_lex_cmp(sname, slen, bname, blen) >= 0) break;
+                    ino = cache->inos[w.snext];
+                    dtype = cache->dtypes[w.snext];
+                    if (ino != 0) {
+                        wrap = w.inblk && (w.inblk * 12 + w.names + 12 + slen > w.bsz);
+                        pos = wrap ? w.blk_base + w.bsz : w.blk_base + w.inblk * 12;
+                        if ((loff_t)pos >= target) {
+                            ctx->pos = (loff_t)pos;
+                            if (!dir_emit(ctx, sname, (int)slen, ino, dtype)) {
+                                cur = nm_erofs_cursor_save(file, &w, dir_node, cache,
+                                                           fsuid, opaque, (loff_t)pos, cur);
+                                return 0;
+                            }
+                            emitted = true;
+                        }
+                        {
+                            struct nm_erofs_cand bc = { .wrap = wrap, .len = slen };
+
+                            nm_erofs_blk_commit(&w, &bc);
+                        }
+                    }
+                    w.snext++;
+                    w.soff += slen;
+                    if ((++consumed & 31) == 0 &&
+                        smp_load_acquire(&dir_node->lex_ver) != w.snap_ver) {
+                        stale_mid = true;
+                        break;
+                    }
+                }
+                if (stale_mid ||
+                    smp_load_acquire(&dir_node->lex_ver) != w.snap_ver) {
+                    if (!emitted) {
+                        nm_erofs_walk_reset(&w);
+                        w.snap_ver = smp_load_acquire(&dir_node->lex_ver);
+                        continue;
+                    }
+                    /* w is at the changed layout's next unconsumed entry. */
+                    ctx->pos = (loff_t)(w.blk_base + w.inblk * 12);
+                    if (cur) nm_dir_cursor_drop(file, cur);
+                    return 0;
+                }
+            }
+        }
+
+        saved = w;
+        if (!nm_erofs_walk_step(&w, vbuf, &cand)) {
+            if (cand.stale) {
+                if (!emitted) {
+                    nm_erofs_walk_reset(&w);
+                    w.snap_ver = cand.cur_ver;
+                    continue;
+                }
+                ctx->pos = (loff_t)(w.blk_base + w.inblk * 12);
+                if (cur) nm_dir_cursor_drop(file, cur);
+                return 0;
+            }
+            break;
+        }
         if (cand.stale) {
             if (!emitted) {
                 nm_erofs_walk_reset(&w);
@@ -1303,31 +1435,8 @@ static int nm_erofs_emit_stream(struct file *file, struct dir_context *ctx,
         ctx->pos = (loff_t)cand.pos;
         if (!dir_emit(ctx, cand.name, (int)cand.len, cand.ino, cand.dtype)) {
             /* Buffer full: park the unadvanced state; ctx->pos is its start. */
-            if (!cur) {
-                cur = nm_dir_cursor_new(file, -1, false);
-                if (!cur) return 0;
-                if (!atomic_inc_not_zero(&dir_node->refs)) {
-                    nm_dir_cursor_drop(file, cur);
-                    return 0;
-                }
-                cur->cache = cache;
-                atomic_inc(&cache->refs);
-                cur->dir_node = dir_node;
-            }
-            cur->lex_mode = true;
-            cur->opaque = opaque;
-            cur->fsuid = fsuid;
-            cur->lex_ver = w.snap_ver;
-            cur->index = -1;
-            cur->dedupe = false;
-            cur->snext = saved.snext;
-            cur->soff = saved.soff;
-            cur->vnext = saved.vnext;
-            cur->dot_state = saved.dot_state;
-            cur->blk_base = saved.blk_base;
-            cur->inblk = saved.inblk;
-            cur->names = saved.names;
-            cur->v_pos = (loff_t)cand.pos;
+            cur = nm_erofs_cursor_save(file, &saved, dir_node, cache, fsuid, opaque,
+                                       (loff_t)cand.pos, cur);
             return 0;
         }
         emitted = true;
