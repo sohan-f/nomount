@@ -9,6 +9,8 @@
 #include <linux/workqueue.h>
 #include <linux/rwsem.h>
 #include <linux/atomic.h>
+#include <linux/seqlock.h>
+#include <linux/spinlock.h>
 #include <linux/file.h>
 #include <linux/magic.h>
 #include <linux/exportfs.h>
@@ -47,6 +49,7 @@
 #define NM_NODE_STOCK_EXISTS (1 << 3)
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
+#define NM_STOCKF_COMPRESSED (1 << 0)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -116,6 +119,23 @@ struct nm_child_array {
     u16 bucket_slots;
     u64 bloom[2];
     u32 starts[] __aligned(4);
+    /* layout: u32 starts[bucket_slots]; [pad]; struct nm_child entries[count]; u32 lex_order[count]; */
+};
+
+#define NM_LEX_CACHE_SLOTS 4
+struct nm_erofs_uid_slot { u32 uid, size; s32 delta; u8 opaque, valid; };
+struct nm_erofs_dir_cache {
+    struct rcu_head rcu;
+    atomic_t refs;
+    spinlock_t lock;
+    seqcount_t seq;
+    u32 bsz, stock_count, pool_bytes, cached_ver;
+    u8 uid_dep, next_slot, has_stock;
+    struct nm_erofs_uid_slot slots[NM_LEX_CACHE_SLOTS];
+    u64 *inos;
+    u8 *dtypes, *lens;
+    char *names;
+    u8 blob[];
 };
 
 struct nm_rule {
@@ -149,6 +169,9 @@ struct nm_node {
     u16 name_hash;
     u8 flags;
     u8 stock_dtype;
+    u8 stock_flags;
+    u32 lex_ver;
+    struct nm_erofs_dir_cache __rcu *erofs_cache;
     int needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
@@ -168,6 +191,11 @@ static inline struct nm_child *nm_entries(struct nm_child_array *arr)
 {
     uintptr_t p = (uintptr_t)arr->starts + arr->bucket_slots * sizeof(u32);
     return (struct nm_child *)((p + 7) & ~(uintptr_t)7);
+}
+
+static inline u32 *nm_lex_order(struct nm_child_array *arr)
+{
+    return (u32 *)(nm_entries(arr) + arr->count);
 }
 
 static inline u16 nm_child_slots_for(int count)
@@ -538,6 +566,16 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
         return true;
 
     return false;
+}
+
+static inline bool nm_is_erofs_sb(struct super_block *sb)
+{
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+    return sb && sb->s_magic == EROFS_SUPER_MAGIC_V1;
+#else
+    (void)sb;
+    return false;
+#endif
 }
 
 static inline bool nm_is_immutable_fs(struct super_block *sb)
