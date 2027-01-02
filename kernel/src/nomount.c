@@ -464,7 +464,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     const struct dentry_operations *orig_dops;
-    bool has_rule = false, match_rule = false, rcu_walk = flags & LOOKUP_RCU;
+    bool has_rule = false, match_rule = false, uid_blocked = false, rcu_walk = flags & LOOKUP_RCU;
 
     if (unlikely(!parent_inode)) return 1;
     const struct inode_operations *inode_iop = inode ? READ_ONCE(inode->i_op) : NULL;
@@ -498,7 +498,10 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
         if (unlikely(nm_uid_check_live())) {
             fsuid = current_fsuid().val;
-            if (nm_check_uid_blocked_rcu(fsuid)) goto resolved;
+            if (nm_check_uid_blocked_rcu(fsuid)) {
+                uid_blocked = true;
+                goto resolved;
+            }
         } else if (arr->uid_count) {
             fsuid = current_fsuid().val;
         }
@@ -521,6 +524,12 @@ resolved:
     if (match_rule) return 1;
     if (!has_rule && bound && bound->backing_child)
         return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
+    if (uid_blocked && !has_rule && !rcu_walk && bound && inode && !bound->backing_child &&
+        node && node == bound->node && (READ_ONCE(node->flags) & NM_NODE_STOCK_ABSENT) &&
+        parent_inode->i_sb == inode->i_sb &&
+        (nm_is_immutable_fs(parent_inode->i_sb) ||
+         (nm_is_native_fs_supported(parent_inode->i_sb) && sb_rdonly(parent_inode->i_sb))))
+        return (flags & LOOKUP_CREATE) ? -EROFS : -ENOENT;
     return nm_drop_dentry(dentry, flags);
 
 passthrough:
